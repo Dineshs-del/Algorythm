@@ -297,8 +297,16 @@ export async function executeCoachTool(
             skippedCount: res.skippedCount,
             remainingPending: res.today.filter((a) => a.status === 'pending').length,
           },
-          summary: `Skipped ${res.skippedCount} problem(s) for today`,
-          changedEntity: `Skipped ${res.skippedCount} pending problem(s) for ${todayKey}`,
+          summary:
+            res.skippedCount > 0
+              ? `Skipped ${res.skippedCount} problem(s) for today`
+              : problem
+                ? `No pending assignment matching "${problem}" to skip`
+                : 'No pending problems to skip today',
+          changedEntity:
+            res.skippedCount > 0
+              ? `Skipped ${res.skippedCount} pending problem(s) for ${todayKey}`
+              : undefined,
         };
       }
 
@@ -347,9 +355,13 @@ export async function executeCoachTool(
           ok: sync.ok,
           data: sync,
           summary: sync.message,
-          changedEntity: sync.newlyMarkedSolved.length > 0
-            ? `Synced LeetCode: marked ${sync.newlyMarkedSolved.length} solved`
-            : `Synced LeetCode (${sync.status})`,
+          changedEntity: sync.ok
+            ? sync.newlyMarkedSolved.length > 0
+              ? `Synced LeetCode: marked ${sync.newlyMarkedSolved.length} solved`
+              : sync.failedAttemptSlugs.length > 0
+                ? `Synced LeetCode: recorded ${sync.failedAttemptSlugs.length} attempted problem(s)`
+                : undefined
+            : undefined,
         };
       }
     }

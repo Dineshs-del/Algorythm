@@ -318,9 +318,9 @@ export async function ensureDailyPlan(
     picked.push(carried);
   }
 
-  // 2. Include due revision if room remains (keep mostly new: reserve up to 1 slot if target >= 2)
+  // 2. Include due revision if room remains (at most 1 revision slot per day so practice stays mostly new)
   const dueRevisions = await store.listDueRevisions(dateKey);
-  const maxRevisionSlots = picked.length === 0 ? 1 : targetCount - picked.length >= 2 ? 1 : 0;
+  const maxRevisionSlots = picked.length < targetCount ? 1 : 0;
   let revAdded = 0;
   for (const rev of dueRevisions) {
     if (picked.length >= targetCount || revAdded >= maxRevisionSlots) break;
@@ -377,9 +377,25 @@ export async function ensureDailyPlan(
   return hydrateAssignments(store, picked);
 }
 
+async function releaseRevisionIfAssigned(
+  store: CoachStore,
+  item: DailyAssignment
+): Promise<void> {
+  if (item.source === 'revision' && item.revisionId) {
+    const rev = await store.getRevision(item.revisionId);
+    if (rev && rev.status === 'assigned') {
+      await store.upsertRevision({
+        ...rev,
+        status: 'pending',
+        completedAt: null,
+      });
+    }
+  }
+}
+
 /**
  * Replaces the current week's topic and replans pending `new` slots for today
- * (preserving already-solved items and active revisions).
+ * (preserving already-solved items, active revisions, and carried-over problems).
  */
 export async function setWeekTopicAndReplan(
   store: CoachStore,
@@ -418,10 +434,9 @@ export async function setWeekTopicAndReplan(
   let replacedCount = 0;
 
   for (const item of todayExisting) {
-    if (item.status === 'solved' || item.source === 'revision') {
-      kept.push(item);
-      usedSlugs.add(item.slug);
-    } else if (item.status === 'pending') {
+    // Keep solved items, revisions, carried-over problems, and already-skipped history.
+    // Only replace pending `new` slots belonging to the previous topic.
+    if (item.status === 'pending' && item.source === 'new') {
       await store.deleteAssignment(item.id);
       replacedCount++;
     } else {
@@ -431,7 +446,7 @@ export async function setWeekTopicAndReplan(
   }
 
   const activeCount = kept.filter((k) => k.status !== 'skipped').length;
-  const needed = Math.max(0, targetCount - activeCount);
+  const needed = Math.max(0, Math.min(3, targetCount) - activeCount);
   const candidates = selectCandidatesForTopic(topic.topicSlug, problems, solvedMap, usedSlugs);
 
   for (let i = 0; i < Math.min(needed, candidates.length); i++) {
@@ -459,6 +474,7 @@ export async function setWeekTopicAndReplan(
 
 /**
  * Swaps one assigned problem on `dateKey` for the next unsolved free problem in this week's topic.
+ * If the swapped item was a revision, resets it back to `pending` so it returns tomorrow.
  */
 export async function swapAssignedProblem(
   store: CoachStore,
@@ -485,6 +501,7 @@ export async function swapAssignedProblem(
   const replacement = candidates[0] ?? null;
 
   await store.upsertAssignment({ ...target, status: 'skipped' });
+  await releaseRevisionIfAssigned(store, target);
 
   let added: DailyAssignment | null = null;
   if (replacement) {
@@ -515,6 +532,7 @@ export async function swapAssignedProblem(
 
 /**
  * Skips all pending problems for today (or one specific slug).
+ * Any skipped revision is released back to `pending` so it returns on the next day.
  */
 export async function skipTodayProblems(
   store: CoachStore,
@@ -527,6 +545,7 @@ export async function skipTodayProblems(
     if (item.status !== 'pending') continue;
     if (slug && item.slug !== slug && item.id !== slug) continue;
     await store.upsertAssignment({ ...item, status: 'skipped' });
+    await releaseRevisionIfAssigned(store, item);
     skippedCount++;
   }
   const hydrated = await hydrateAssignments(store, await store.listAssignmentsByDate(dateKey));

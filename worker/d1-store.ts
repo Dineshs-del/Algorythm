@@ -27,6 +27,7 @@ interface D1PreparedStatement {
 
 export interface D1Database {
   prepare(query: string): D1PreparedStatement;
+  batch?(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
 const DEFAULT_SETTINGS: CoachSettings = {
@@ -55,45 +56,95 @@ function parseArr<T>(raw: unknown): T[] {
   }
 }
 
+let seededIsolate = false;
+
 export class D1CoachStore implements CoachStore {
   constructor(private readonly db: D1Database) {}
 
   async ensureSeeded(): Promise<void> {
-    for (const t of DEFAULT_TOPICS) {
-      await this.db
-        .prepare(
-          `INSERT INTO topic_lists (topic_slug, name, sort_order, patterns)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(topic_slug) DO UPDATE SET name = excluded.name, sort_order = excluded.sort_order, patterns = excluded.patterns`
-        )
-        .bind(t.topicSlug, t.name, t.sortOrder, JSON.stringify(t.patterns))
-        .run();
+    if (seededIsolate) return;
+
+    // Single D1 query check — avoids ~112 queries on every request (free plan allows 50).
+    const counts = await this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM topic_lists) AS topics,
+           (SELECT COUNT(*) FROM problems WHERE curated_topic IS NOT NULL) AS seeded,
+           (SELECT COUNT(*) FROM settings) AS settings`
+      )
+      .first();
+
+    const topicCount = Number(counts?.topics ?? 0);
+    const problemCount = Number(counts?.seeded ?? 0);
+    const settingsCount = Number(counts?.settings ?? 0);
+
+    if (
+      topicCount >= DEFAULT_TOPICS.length &&
+      problemCount >= SEED_PROBLEMS.length &&
+      settingsCount > 0
+    ) {
+      seededIsolate = true;
+      return;
     }
 
-    const counters = new Map<string, number>();
-    for (const p of SEED_PROBLEMS) {
-      const ord = (counters.get(p.topicSlug) ?? 0) + 1;
-      counters.set(p.topicSlug, ord);
-      await this.db
-        .prepare(
-          `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL)
-           ON CONFLICT(slug) DO UPDATE SET curated_topic = excluded.curated_topic, curated_pattern = excluded.curated_pattern, curated_order = excluded.curated_order`
-        )
-        .bind(p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.tags), p.topicSlug, p.pattern, ord)
-        .run();
-    }
+    const statements: D1PreparedStatement[] = [];
 
-    const existing = await this.db.prepare('SELECT key FROM settings LIMIT 1').first();
-    if (!existing) {
-      const now = new Date().toISOString();
-      for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-        await this.db
-          .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
-          .bind(k, JSON.stringify(v), now)
-          .run();
+    if (topicCount < DEFAULT_TOPICS.length) {
+      for (const t of DEFAULT_TOPICS) {
+        statements.push(
+          this.db
+            .prepare(
+              `INSERT INTO topic_lists (topic_slug, name, sort_order, patterns)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(topic_slug) DO UPDATE SET name = excluded.name, sort_order = excluded.sort_order, patterns = excluded.patterns`
+            )
+            .bind(t.topicSlug, t.name, t.sortOrder, JSON.stringify(t.patterns))
+        );
       }
     }
+
+    if (problemCount < SEED_PROBLEMS.length) {
+      const counters = new Map<string, number>();
+      for (const p of SEED_PROBLEMS) {
+        const ord = (counters.get(p.topicSlug) ?? 0) + 1;
+        counters.set(p.topicSlug, ord);
+        statements.push(
+          this.db
+            .prepare(
+              `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL)
+               ON CONFLICT(slug) DO UPDATE SET curated_topic = excluded.curated_topic, curated_pattern = excluded.curated_pattern, curated_order = excluded.curated_order`
+            )
+            .bind(p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.tags), p.topicSlug, p.pattern, ord)
+        );
+      }
+    }
+
+    if (settingsCount === 0) {
+      const now = new Date().toISOString();
+      for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+        statements.push(
+          this.db
+            .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+            .bind(k, JSON.stringify(v), now)
+        );
+      }
+    }
+
+    if (statements.length > 0) {
+      if (typeof this.db.batch === 'function') {
+        // Chunk into batches of 40 statements for safe D1 execution
+        for (let i = 0; i < statements.length; i += 40) {
+          await this.db.batch(statements.slice(i, i + 40));
+        }
+      } else {
+        for (const stmt of statements) {
+          await stmt.run();
+        }
+      }
+    }
+
+    seededIsolate = true;
   }
 
   async listTopics(): Promise<TopicDefinition[]> {

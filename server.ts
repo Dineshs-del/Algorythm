@@ -50,8 +50,11 @@ async function bootstrap() {
 
   const runManualSync = () => runIncrementalSync(store, 'manual');
 
-  // --- Remote MCP Streamable HTTP endpoint (protected by MCP_TOKEN) ---
-  app.all('/mcp', createMcpHandler(store, runManualSync));
+  // --- Remote MCP Streamable HTTP endpoints ---
+  // Supports both secret URL path (`/mcp/<MCP_TOKEN>`) and bearer header (`/mcp`)
+  const mcpHandler = createMcpHandler(store, runManualSync);
+  app.all('/mcp', mcpHandler);
+  app.all('/mcp/:secret', mcpHandler);
 
   // --- Auth endpoints (unauthenticated) ---
   app.get('/api/auth/status', async (req, res) => {

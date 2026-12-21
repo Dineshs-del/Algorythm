@@ -84,10 +84,12 @@ npx wrangler deploy
 - **Desktop (Chrome/Edge):** Open your URL → click the install icon in the address bar or **Settings → Install app**, then enable notifications.
 
 ### 8. Add the MCP server to Claude as a custom connector
+Because bearer-token headers on custom connectors are still limited to certain Claude organisations, use the **secret URL path** fallback (bearer header auth on `/mcp` also works if your org supports it):
 1. Open Claude → **Settings → Connectors → Add custom connector**.
-2. URL: `https://<your-worker-url>/mcp`
-3. Auth: **API key / Bearer token** (`Authorization: Bearer <your MCP_TOKEN>`).
-4. Tools exposed: `get_today`, `get_week_plan`, `set_week_topic`, `swap_problem`, `skip_today`, `mark_hard`, `get_progress`, `sync_now`.
+2. URL: `https://<your-worker-url>/mcp/<your-long-MCP_TOKEN>`
+3. Leave custom auth blank (the long random token in the path authenticates the request; treat that URL like a password and never share it).
+4. Optional header alternative: `https://<your-worker-url>/mcp` with `Authorization: Bearer <your MCP_TOKEN>`.
+5. Tools exposed: `get_today`, `get_week_plan`, `set_week_topic`, `swap_problem`, `skip_today`, `mark_hard`, `get_progress`, `sync_now`.
 
 ### 9. Replacing an expired LeetCode cookie
 1. Grab a fresh `LEETCODE_SESSION` (and `csrftoken`) from browser DevTools.

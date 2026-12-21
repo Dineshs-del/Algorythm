@@ -1,6 +1,34 @@
+import { GoogleGenAI } from '@google/genai';
+import {
+  formatAgentError,
+  runCoachAgentTurn,
+  type StreamEventLike,
+} from '../shared/agent-runner.ts';
 import { TOOL_DEFINITIONS, executeCoachTool } from '../shared/agent-tools.ts';
-import { ensureDailyPlan, ensureWeeklyPlan, finalizeWeekAndPlanNext } from '../shared/planner.ts';
-import { buildReminderDedupeKey, getIstDateKey, isWithinReminderWindow } from '../shared/timezone.ts';
+import {
+  probeLeetCodeCore,
+  runFullImportBatchCore,
+  runIncrementalSyncCore,
+} from '../shared/leetcode-core.ts';
+import {
+  computeProgress,
+  ensureDailyPlan,
+  ensureWeeklyPlan,
+  finalizeWeekAndPlanNext,
+  markProblemHard,
+  setWeekTopicAndReplan,
+  skipTodayProblems,
+  swapAssignedProblem,
+} from '../shared/planner.ts';
+import { resolveTopicSlug } from '../shared/seed.ts';
+import {
+  buildReminderDedupeKey,
+  formatIstTimestamp,
+  getIstDateKey,
+  isWithinReminderWindow,
+  parseHHMM,
+} from '../shared/timezone.ts';
+import { sendWebPushViaFetch } from '../shared/webpush-crypto.ts';
 import { D1CoachStore, type D1Database } from './d1-store.ts';
 
 export interface Env {
@@ -17,39 +45,9 @@ export interface Env {
   VAPID_SUBJECT?: string;
 }
 
-/**
- * Step 1 connectivity probe: tests whether Cloudflare Worker egress
- * can authenticate with LeetCode GraphQL using LEETCODE_SESSION.
- */
-async function probeLeetCode(env: Env) {
-  if (!env.LEETCODE_SESSION) {
-    return { ok: false, reason: 'LEETCODE_SESSION secret is missing' };
-  }
-  const cookie = env.LEETCODE_CSRF_TOKEN
-    ? `LEETCODE_SESSION=${env.LEETCODE_SESSION}; csrftoken=${env.LEETCODE_CSRF_TOKEN}`
-    : `LEETCODE_SESSION=${env.LEETCODE_SESSION}`;
-  const res = await fetch('https://leetcode.com/graphql', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Referer: 'https://leetcode.com',
-      Cookie: cookie,
-      ...(env.LEETCODE_CSRF_TOKEN ? { 'x-csrftoken': env.LEETCODE_CSRF_TOKEN } : {}),
-    },
-    body: JSON.stringify({
-      query: 'query globalData { userStatus { isSignedIn username } }',
-    }),
-  });
-  const ct = res.headers.get('content-type') ?? '';
-  if (!res.ok || !ct.includes('application/json')) {
-    return { ok: false, status: res.status, blocked: true, contentType: ct };
-  }
-  const data = (await res.json()) as { data?: { userStatus?: { isSignedIn: boolean; username: string } } };
-  return {
-    ok: Boolean(data.data?.userStatus?.isSignedIn),
-    username: data.data?.userStatus?.username ?? null,
-  };
-}
+const SESSION_COOKIE_NAME = 'lc_coach_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30;
+const MCP_PROTOCOL_VERSION = '2025-03-26';
 
 function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length || a.length === 0) return false;
@@ -60,49 +58,209 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const store = new D1CoachStore(env.DB);
-    await store.ensureSeeded();
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
-    // Protected connectivity probe (Section 12 Step 1)
-    if (url.pathname === '/api/probe-leetcode') {
-      const auth = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
-      if (!env.MCP_TOKEN || !constantTimeEquals(auth, env.MCP_TOKEN)) {
-        return Response.json({ error: 'Unauthorized' }, { status: 401 });
-      }
-      return Response.json(await probeLeetCode(env));
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(Math.floor(hex.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function hashPassphraseWeb(
+  passphrase: string,
+  saltHex?: string
+): Promise<{ hash: string; salt: string }> {
+  const saltBytes = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const saltBuffer = new Uint8Array(saltBytes).buffer;
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBuffer, iterations: 100_000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return { hash: bytesToHex(new Uint8Array(derived)), salt: bytesToHex(saltBytes) };
+}
+
+function parseCookies(header: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+function makeSessionCookie(token: string, clear = false): string {
+  if (clear) {
+    return `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  const expires = new Date(Date.now() + SESSION_TTL_MS).toUTCString();
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${Math.floor(
+    SESSION_TTL_MS / 1000
+  )}; Expires=${expires}; HttpOnly; Secure; SameSite=None; Partitioned`;
+}
+
+function isSameOriginOrCustomHeader(req: Request, url: URL): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  if (req.headers.get('x-requested-with') === 'LeetCodeCoach') return true;
+  const origin = req.headers.get('origin');
+  if (!origin) return true;
+  try {
+    return new URL(origin).host.toLowerCase() === url.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+async function isAuthenticated(store: D1CoachStore, req: Request): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  const auth = req.headers.get('authorization');
+  if (auth?.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+    if (token && (await store.hasValidSession(await sha256Hex(token), nowIso))) return true;
+  }
+  const cookies = parseCookies(req.headers.get('cookie'));
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken && (await store.hasValidSession(await sha256Hex(cookieToken), nowIso))) {
+    return true;
+  }
+  return false;
+}
+
+async function issueSessionCookie(store: D1CoachStore): Promise<string> {
+  const rawToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  await store.createSession(await sha256Hex(rawToken), expiresAt);
+  return makeSessionCookie(rawToken);
+}
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return Response.json(data, { status, headers: extraHeaders });
+}
+
+function getPushEnv(env: Env) {
+  return {
+    publicKey: env.VAPID_PUBLIC_KEY,
+    privateKey: env.VAPID_PRIVATE_KEY,
+    subject: env.VAPID_SUBJECT,
+  };
+}
+
+function getLeetCodeCreds(env: Env) {
+  return { session: env.LEETCODE_SESSION, csrf: env.LEETCODE_CSRF_TOKEN };
+}
+
+function createAuthFailureHandler(store: D1CoachStore, env: Env) {
+  return async (message: string) => {
+    const settings = await store.getSettings();
+    await store.updateSettings({ authWarning: message.slice(0, 300) });
+    const lastNotified = settings.lastCookieWarningNotifiedAt
+      ? new Date(settings.lastCookieWarningNotifiedAt).getTime()
+      : 0;
+    if (Date.now() - lastNotified > 12 * 60 * 60 * 1000) {
+      await sendWebPushViaFetch(store, getPushEnv(env), {
+        title: 'LeetCode cookie needs refresh',
+        body: 'Sync paused because LEETCODE_SESSION expired or was blocked. Existing solved data is preserved.',
+        url: '/?screen=settings',
+        tag: 'leetcode-auth-warning',
+      });
+      await store.updateSettings({ lastCookieWarningNotifiedAt: new Date().toISOString() });
     }
+  };
+}
 
-    // Remote MCP Streamable HTTP endpoint protected with MCP_TOKEN
-    if (url.pathname === '/mcp') {
-      const auth = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
-      if (!env.MCP_TOKEN || !constantTimeEquals(auth, env.MCP_TOKEN)) {
-        return Response.json({ error: 'Invalid or missing MCP token' }, { status: 401 });
-      }
-      if (request.method !== 'POST') {
-        return Response.json({ error: 'Use POST for stateless MCP requests' }, { status: 405 });
-      }
-      const msg = (await request.json()) as {
-        jsonrpc: '2.0';
-        id?: string | number | null;
-        method: string;
-        params?: Record<string, unknown>;
-      };
-      if (msg.method === 'initialize') {
-        return Response.json({
+async function runSync(
+  store: D1CoachStore,
+  env: Env,
+  mode: 'incremental' | 'manual'
+) {
+  return runIncrementalSyncCore(store, getLeetCodeCreds(env), mode, {
+    onAuthFailure: createAuthFailureHandler(store, env),
+  });
+}
+
+function verifyMcpAuth(request: Request, url: URL, env: Env): { ok: boolean; status: number; error?: string } {
+  const configured = env.MCP_TOKEN?.trim();
+  if (!configured) {
+    return { ok: false, status: 503, error: 'MCP_TOKEN is not configured.' };
+  }
+  // Option 1: Secret URL path (/mcp/<MCP_TOKEN>) — works with Claude custom connectors without beta headers
+  if (url.pathname.startsWith('/mcp/')) {
+    const presented = decodeURIComponent(url.pathname.slice('/mcp/'.length)).trim();
+    return constantTimeEquals(presented, configured)
+      ? { ok: true, status: 200 }
+      : { ok: false, status: 401, error: 'Invalid MCP secret URL.' };
+  }
+  // Option 2: Bearer / x-mcp-token header on /mcp
+  const authHeader = request.headers.get('authorization');
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const custom = request.headers.get('x-mcp-token')?.trim() ?? '';
+  const presented = bearer || custom;
+  return constantTimeEquals(presented, configured)
+    ? { ok: true, status: 200 }
+    : { ok: false, status: 401, error: 'Invalid or missing MCP bearer token.' };
+}
+
+async function handleMcpRequest(
+  request: Request,
+  url: URL,
+  store: D1CoachStore,
+  env: Env
+): Promise<Response> {
+  const auth = verifyMcpAuth(request, url, env);
+  if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
+  if (request.method === 'DELETE') return new Response(null, { status: 204 });
+  if (request.method !== 'POST') {
+    return jsonResponse({ error: 'Use POST for stateless MCP requests.' }, 405);
+  }
+
+  const body = (await request.json()) as
+    | { jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> }
+    | Array<{ jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> }>;
+
+  const handleOne = async (msg: {
+    jsonrpc: '2.0';
+    id?: string | number | null;
+    method: string;
+    params?: Record<string, unknown>;
+  }) => {
+    if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC request' } };
+    }
+    switch (msg.method) {
+      case 'initialize':
+        return {
           jsonrpc: '2.0',
           id: msg.id ?? null,
           result: {
-            protocolVersion: '2025-03-26',
+            protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: 'leetcode-coach-mcp', version: '1.0.0' },
           },
-        });
-      }
-      if (msg.method === 'tools/list') {
-        return Response.json({
+        };
+      case 'notifications/initialized':
+        return null;
+      case 'ping':
+        return { jsonrpc: '2.0', id: msg.id ?? null, result: {} };
+      case 'tools/list':
+        return {
           jsonrpc: '2.0',
           id: msg.id ?? null,
           result: {
@@ -112,42 +270,386 @@ export default {
               inputSchema: t.jsonSchema,
             })),
           },
-        });
-      }
-      if (msg.method === 'tools/call') {
-        const out = await executeCoachTool(String(msg.params?.name ?? ''), msg.params?.arguments ?? {}, {
-          store,
-          runSync: async () => ({
-            ok: false,
-            status: 'not_configured',
-            mode: 'manual',
-            fetchedCount: 0,
-            solvedCount: 0,
-            newlyMarkedSolved: [],
-            failedAttemptSlugs: [],
-            hasMore: false,
-            cursorSkip: 0,
-            message: 'Run Node sync script or connect full Worker sync handler.',
-          }),
-        });
-        return Response.json({
+        };
+      case 'tools/call': {
+        const out = await executeCoachTool(
+          String(msg.params?.name ?? ''),
+          msg.params?.arguments ?? {},
+          { store, runSync: () => runSync(store, env, 'manual') }
+        );
+        return {
           jsonrpc: '2.0',
           id: msg.id ?? null,
           result: {
             content: [{ type: 'text', text: JSON.stringify(out.data, null, 2) }],
             isError: !out.ok,
           },
-        });
+        };
       }
-      return Response.json({
-        jsonrpc: '2.0',
-        id: msg.id ?? null,
-        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      default:
+        return { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32601, message: `Method not found: ${msg.method}` } };
+    }
+  };
+
+  if (Array.isArray(body)) {
+    const results = (await Promise.all(body.map(handleOne))).filter(Boolean);
+    return results.length === 0 ? new Response(null, { status: 202 }) : jsonResponse(results);
+  }
+  const result = await handleOne(body);
+  return result === null ? new Response(null, { status: 202 }) : jsonResponse(result);
+}
+
+function handleChatStream(
+  store: D1CoachStore,
+  env: Env,
+  userMessage: string
+): Response {
+  const encoder = new TextEncoder();
+  const model = env.GEMINI_MODEL?.trim() || 'gemini-helium';
+  const apiKey = env.GEMINI_API_KEY?.trim();
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const writeSse = (event: string, data: unknown) => {
+        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+
+      if (!apiKey) {
+        writeSse('error', {
+          message:
+            'GEMINI_API_KEY is not configured. Today, Progress, Settings, and LeetCode sync keep working without it.',
+        });
+        controller.close();
+        return;
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      try {
+        await runCoachAgentTurn({
+          store,
+          runSync: () => runSync(store, env, 'manual'),
+          userMessage,
+          createStream: async ({ input, systemInstruction, tools }) => {
+            const s = await ai.interactions.create({
+              model,
+              input: input as never,
+              system_instruction: systemInstruction,
+              tools: tools as never,
+              stream: true,
+              store: false,
+            });
+            return s as unknown as AsyncIterable<StreamEventLike>;
+          },
+          callbacks: {
+            onUserSaved: (message) => writeSse('user_saved', { message }),
+            onDelta: (text) => writeSse('delta', { text }),
+            onToolStart: (name, args) => writeSse('tool_start', { name, args }),
+            onToolEnd: (event, changedEntity) => writeSse('tool_end', { event, changedEntity }),
+            onDone: (message) => writeSse('done', { message }),
+            onError: (message) => writeSse('error', { message }),
+          },
+        });
+      } catch (err) {
+        writeSse('error', { message: formatAgentError(err) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    },
+  });
+}
+
+function getCapabilities(env: Env, settings: { lastSuccessfulSyncAt: string | null }, pushDeviceCount: number) {
+  return {
+    geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
+    geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-helium',
+    leetcodeConfigured: Boolean(env.LEETCODE_SESSION?.trim()),
+    pushConfigured: Boolean(env.VAPID_PUBLIC_KEY?.trim() && env.VAPID_PRIVATE_KEY?.trim()),
+    vapidPublicKey: env.VAPID_PUBLIC_KEY?.trim() || null,
+    mcpConfigured: Boolean(env.MCP_TOKEN?.trim()),
+    pushDeviceCount,
+    lastSuccessfulSyncLabel: formatIstTimestamp(settings.lastSuccessfulSyncAt),
+  };
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const store = new D1CoachStore(env.DB);
+
+    // 1. Remote MCP Streamable HTTP (/mcp or /mcp/<MCP_TOKEN>)
+    if (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
+      await store.ensureSeeded();
+      return handleMcpRequest(request, url, store, env);
+    }
+
+    // 2. Step 1 LeetCode egress connectivity probe
+    if (url.pathname === '/api/probe-leetcode') {
+      const auth = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim() ?? '';
+      if (!env.MCP_TOKEN || !constantTimeEquals(auth, env.MCP_TOKEN)) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+      return jsonResponse(await probeLeetCodeCore(getLeetCodeCreds(env)));
+    }
+
+    if (!url.pathname.startsWith('/api/')) {
+      return env.ASSETS.fetch(request);
+    }
+
+    await store.ensureSeeded();
+
+    if (!isSameOriginOrCustomHeader(request, url)) {
+      return jsonResponse({ error: 'Cross-origin request rejected.' }, 403);
+    }
+
+    // --- Unauthenticated auth routes ---
+    if (url.pathname === '/api/auth/status' && request.method === 'GET') {
+      const envPass = env.APP_PASSPHRASE?.trim() || null;
+      const stored = await store.getAuthConfig();
+      return jsonResponse({
+        authenticated: await isAuthenticated(store, request),
+        needsSetup: !envPass && !stored,
+        passphraseSource: envPass ? 'env' : stored ? 'setup' : 'unset',
       });
     }
 
-    // Serve built PWA frontend assets
-    return env.ASSETS.fetch(request);
+    if (url.pathname === '/api/auth/setup' && request.method === 'POST') {
+      if (env.APP_PASSPHRASE?.trim()) {
+        return jsonResponse({ error: 'Passphrase is managed by APP_PASSPHRASE secret.' }, 409);
+      }
+      if (await store.getAuthConfig()) {
+        return jsonResponse({ error: 'Passphrase has already been configured.' }, 409);
+      }
+      const body = (await request.json()) as { passphrase?: string };
+      const pass = String(body?.passphrase ?? '').trim();
+      if (pass.length < 6) {
+        return jsonResponse({ error: 'Choose a passphrase of at least 6 characters.' }, 400);
+      }
+      const { hash, salt } = await hashPassphraseWeb(pass);
+      await store.setAuthConfig(hash, salt);
+      const cookie = await issueSessionCookie(store);
+      return jsonResponse({ ok: true }, 201, { 'Set-Cookie': cookie });
+    }
+
+    if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+      const body = (await request.json()) as { passphrase?: string };
+      const pass = String(body?.passphrase ?? '');
+      const envPass = env.APP_PASSPHRASE?.trim();
+      let valid = false;
+      if (envPass) {
+        valid = constantTimeEquals(pass, envPass);
+      } else {
+        const stored = await store.getAuthConfig();
+        if (stored) {
+          const { hash } = await hashPassphraseWeb(pass, stored.salt);
+          valid = constantTimeEquals(hash, stored.passphraseHash);
+        }
+      }
+      if (!valid) return jsonResponse({ error: 'Incorrect passphrase.' }, 401);
+      const cookie = await issueSessionCookie(store);
+      return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
+    }
+
+    if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+      const cookies = parseCookies(request.headers.get('cookie'));
+      const rawToken = cookies[SESSION_COOKIE_NAME];
+      if (rawToken) await store.deleteSession(await sha256Hex(rawToken));
+      return jsonResponse({ ok: true }, 200, { 'Set-Cookie': makeSessionCookie('', true) });
+    }
+
+    // --- Protected API routes ---
+    if (!(await isAuthenticated(store, request))) {
+      return jsonResponse({ error: 'Authentication required.' }, 401);
+    }
+
+    const todayKey = getIstDateKey();
+
+    try {
+      if (url.pathname === '/api/state/summary' && request.method === 'GET') {
+        const [today, progress, settings, syncLogs, topics, subs] = await Promise.all([
+          ensureDailyPlan(store, todayKey),
+          computeProgress(store, todayKey),
+          store.getSettings(),
+          store.listSyncLogs(10),
+          store.listTopics(),
+          store.listPushSubscriptions(),
+        ]);
+        return jsonResponse({
+          dateKey: todayKey,
+          today,
+          progress,
+          settings,
+          topics,
+          lastSync: syncLogs[0] ?? null,
+          syncLogs,
+          capabilities: getCapabilities(env, settings, subs.length),
+        });
+      }
+
+      if (url.pathname === '/api/today' && request.method === 'GET') {
+        const [today, weekPlan, settings] = await Promise.all([
+          ensureDailyPlan(store, todayKey),
+          ensureWeeklyPlan(store, todayKey),
+          store.getSettings(),
+        ]);
+        return jsonResponse({ dateKey: todayKey, weekPlan, items: today, authWarning: settings.authWarning });
+      }
+
+      const todayAction = /^\/api\/today\/([^/]+)\/(hard|swap|skip)$/.exec(url.pathname);
+      if (todayAction && request.method === 'POST') {
+        const id = decodeURIComponent(todayAction[1]);
+        const action = todayAction[2];
+        if (action === 'hard') {
+          const result = await markProblemHard(store, id, todayKey);
+          return jsonResponse({ ok: true, revision: result.revision, today: await ensureDailyPlan(store, todayKey) });
+        }
+        if (action === 'swap') {
+          return jsonResponse({ ok: true, ...(await swapAssignedProblem(store, id, todayKey)) });
+        }
+        return jsonResponse({ ok: true, ...(await skipTodayProblems(store, todayKey, id)) });
+      }
+
+      if (url.pathname === '/api/today/skip-all' && request.method === 'POST') {
+        return jsonResponse({ ok: true, ...(await skipTodayProblems(store, todayKey)) });
+      }
+
+      if (url.pathname === '/api/progress' && request.method === 'GET') {
+        return jsonResponse(await computeProgress(store, todayKey));
+      }
+
+      if (url.pathname === '/api/week/topic' && request.method === 'POST') {
+        const body = (await request.json()) as { topic?: string };
+        const slug = resolveTopicSlug(String(body?.topic ?? ''));
+        if (!slug) return jsonResponse({ error: `Unknown topic "${body?.topic ?? ''}".` }, 400);
+        return jsonResponse({ ok: true, ...(await setWeekTopicAndReplan(store, slug, todayKey)) });
+      }
+
+      if (url.pathname === '/api/settings' && request.method === 'GET') {
+        const [settings, topics, syncLogs, subs] = await Promise.all([
+          store.getSettings(),
+          store.listTopics(),
+          store.listSyncLogs(15),
+          store.listPushSubscriptions(),
+        ]);
+        return jsonResponse({
+          settings,
+          topics,
+          syncLogs,
+          capabilities: getCapabilities(env, settings, subs.length),
+        });
+      }
+
+      if (url.pathname === '/api/settings' && request.method === 'PUT') {
+        const body = (await request.json()) as Record<string, unknown>;
+        const patch: Record<string, unknown> = {};
+        if (Array.isArray(body.topicOrder)) {
+          const valid = new Set((await store.listTopics()).map((t) => t.topicSlug));
+          patch.topicOrder = body.topicOrder.map(String).filter((s) => valid.has(s));
+        }
+        if (body.dailyTarget === 2 || body.dailyTarget === 3) patch.dailyTarget = body.dailyTarget;
+        for (const k of ['morningReminderTime', 'eveningReminderTime', 'sundaySummaryTime'] as const) {
+          if (typeof body[k] === 'string') {
+            if (parseHHMM(String(body[k])) === null) {
+              return jsonResponse({ error: `${k} must be HH:MM (24-hour IST).` }, 400);
+            }
+            patch[k] = body[k];
+          }
+        }
+        return jsonResponse({ ok: true, settings: await store.updateSettings(patch) });
+      }
+
+      if (url.pathname === '/api/sync' && request.method === 'POST') {
+        return jsonResponse(await runSync(store, env, 'manual'));
+      }
+
+      if (url.pathname === '/api/sync/full-import' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { reset?: boolean };
+        return jsonResponse(
+          await runFullImportBatchCore(store, getLeetCodeCreds(env), {
+            batchSize: 50,
+            resetCursor: Boolean(body?.reset),
+            callbacks: { onAuthFailure: createAuthFailureHandler(store, env) },
+          })
+        );
+      }
+
+      if (url.pathname === '/api/push/subscribe' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          endpoint?: string;
+          keys?: { p256dh?: string; auth?: string };
+          deviceLabel?: string;
+        };
+        if (!body?.endpoint || !body?.keys?.p256dh || !body?.keys?.auth) {
+          return jsonResponse({ error: 'Invalid push subscription payload.' }, 400);
+        }
+        const now = new Date().toISOString();
+        await store.upsertPushSubscription({
+          endpoint: body.endpoint,
+          p256dh: body.keys.p256dh,
+          auth: body.keys.auth,
+          deviceLabel: body.deviceLabel ?? null,
+          createdAt: now,
+          lastUsedAt: now,
+        });
+        return jsonResponse({ ok: true }, 201);
+      }
+
+      if (url.pathname === '/api/push/unsubscribe' && request.method === 'POST') {
+        const body = (await request.json()) as { endpoint?: string };
+        if (!body?.endpoint) return jsonResponse({ error: 'Endpoint required.' }, 400);
+        await store.deletePushSubscription(body.endpoint);
+        return jsonResponse({ ok: true });
+      }
+
+      if (url.pathname === '/api/push/test' && request.method === 'POST') {
+        return jsonResponse(
+          await sendWebPushViaFetch(store, getPushEnv(env), {
+            title: 'LeetCode Coach test notification',
+            body: 'Notifications are working. Tapping opens Today.',
+            url: '/?screen=today',
+            tag: 'test-push',
+          })
+        );
+      }
+
+      if (url.pathname === '/api/chat' && request.method === 'GET') {
+        return jsonResponse({
+          messages: await store.listChatMessages(80),
+          geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
+          geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-helium',
+        });
+      }
+
+      if (url.pathname === '/api/chat' && request.method === 'DELETE') {
+        await store.clearChatMessages();
+        return jsonResponse({ ok: true });
+      }
+
+      if (url.pathname === '/api/chat' && request.method === 'POST') {
+        const body = (await request.json()) as { message?: string };
+        const msg = String(body?.message ?? '').trim();
+        if (!msg) return jsonResponse({ error: 'Message cannot be empty.' }, 400);
+        return handleChatStream(store, env, msg);
+      }
+
+      return jsonResponse({ error: 'Not found' }, 404);
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Internal server error' },
+        500
+      );
+    }
   },
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
@@ -156,14 +658,63 @@ export default {
     const now = new Date();
     const todayKey = getIstDateKey(now);
     const settings = await store.getSettings();
-    await ensureWeeklyPlan(store, todayKey);
-    await ensureDailyPlan(store, todayKey, now.toISOString());
 
+    // 1. Every 30-min cron: incremental read-only LeetCode sync
+    if (env.LEETCODE_SESSION?.trim()) {
+      await runSync(store, env, 'incremental');
+    }
+
+    await ensureWeeklyPlan(store, todayKey);
+    const today = await ensureDailyPlan(store, todayKey, now.toISOString());
+
+    // 2. Morning reminder
+    if (isWithinReminderWindow(now, settings.morningReminderTime, 30)) {
+      const key = buildReminderDedupeKey('morning', todayKey);
+      if (!(await store.hasNotificationBeenSent(key))) {
+        const pending = today.filter((a) => a.status === 'pending');
+        const names = pending.map((a) => a.problem?.title ?? a.slug).join(', ');
+        const res = await sendWebPushViaFetch(store, getPushEnv(env), {
+          title: "Today's LeetCode plan",
+          body: pending.length > 0 ? `Today's ${pending.length} problems: ${names}` : "Today's plan is ready.",
+          url: '/?screen=today',
+          tag: key,
+        });
+        await store.recordNotificationSent(key, 'morning', res.sent);
+      }
+    }
+
+    // 3. Evening reminder: only if unsolved (sync already ran above)
+    if (isWithinReminderWindow(now, settings.eveningReminderTime, 30)) {
+      const key = buildReminderDedupeKey('evening', todayKey);
+      if (!(await store.hasNotificationBeenSent(key))) {
+        const pending = today.filter((a) => a.status === 'pending');
+        if (pending.length > 0) {
+          const names = pending.map((a) => a.problem?.title ?? a.slug).join(', ');
+          const res = await sendWebPushViaFetch(store, getPushEnv(env), {
+            title: `${pending.length} problem(s) left today`,
+            body: `Still unsolved: ${names}`,
+            url: '/?screen=today',
+            tag: key,
+          });
+          await store.recordNotificationSent(key, 'evening', res.sent);
+        } else {
+          await store.recordNotificationSent(key, 'evening_all_done', 0);
+        }
+      }
+    }
+
+    // 4. Sunday summary & next week plan
     if (isWithinReminderWindow(now, settings.sundaySummaryTime, 30, 0)) {
       const key = buildReminderDedupeKey('sunday_summary', todayKey);
       if (!(await store.hasNotificationBeenSent(key))) {
-        await finalizeWeekAndPlanNext(store, todayKey);
-        await store.recordNotificationSent(key, 'sunday_summary', 0);
+        const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey);
+        const res = await sendWebPushViaFetch(store, getPushEnv(env), {
+          title: `Week wrapped · Next: ${nextPlan.topicName}`,
+          body: summary,
+          url: '/?screen=progress',
+          tag: key,
+        });
+        await store.recordNotificationSent(key, 'sunday_summary', res.sent);
       }
     }
   },
