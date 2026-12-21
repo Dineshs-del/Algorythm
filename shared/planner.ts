@@ -1,0 +1,767 @@
+import type { CoachStore } from './db-interface.ts';
+import { DEFAULT_TOPICS, TOPIC_TAG_ALIASES } from './seed.ts';
+import { addDays, diffDays, getIstDateKey, getWeekStartIst } from './timezone.ts';
+import type {
+  DailyAssignment,
+  Problem,
+  ProgressSummary,
+  RevisionItem,
+  RevisionReason,
+  SolvedRecord,
+  TopicProgressRow,
+  WeeklyPlan,
+} from './types.ts';
+
+export const REVISION_INTERVALS_DAYS = [3, 7, 21] as const;
+
+function makeId(prefix: string): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`;
+  }
+  const bytes = new Uint8Array(10);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${hex}`;
+}
+
+export function getRevisionIntervalDays(stage: number): number {
+  const idx = Math.max(0, Math.min(REVISION_INTERVALS_DAYS.length - 1, stage - 1));
+  return REVISION_INTERVALS_DAYS[idx];
+}
+
+function difficultyRank(diff: string): number {
+  if (diff === 'Easy') return 0;
+  if (diff === 'Medium') return 1;
+  return 2;
+}
+
+/**
+ * Computes candidate unsolved, free problems for a given topic.
+ * Prefers the curated ordered list first, then fills with any other unsolved
+ * free problems carrying a matching tag from synced LeetCode metadata.
+ */
+export function selectCandidatesForTopic(
+  topicSlug: string,
+  problems: Problem[],
+  solvedMap: Map<string, SolvedRecord>,
+  excludeSlugs: Set<string>
+): Problem[] {
+  const isEligible = (p: Problem) => {
+    if (p.paidOnly) return false;
+    if (excludeSlugs.has(p.slug)) return false;
+    const rec = solvedMap.get(p.slug);
+    return !rec || rec.status !== 'solved';
+  };
+
+  const curated = problems
+    .filter((p) => p.curatedTopic === topicSlug && isEligible(p))
+    .sort((a, b) => (a.curatedOrder ?? 9999) - (b.curatedOrder ?? 9999));
+
+  const curatedSlugs = new Set(curated.map((p) => p.slug));
+  const aliases = new Set(TOPIC_TAG_ALIASES[topicSlug] ?? [topicSlug]);
+
+  const fallback = problems
+    .filter((p) => {
+      if (curatedSlugs.has(p.slug) || !isEligible(p)) return false;
+      return p.topicTags.some((tag) => aliases.has(tag.toLowerCase()));
+    })
+    .sort((a, b) => {
+      const dr = difficultyRank(a.difficulty) - difficultyRank(b.difficulty);
+      if (dr !== 0) return dr;
+      return (a.frontendId ?? 99999) - (b.frontendId ?? 99999);
+    });
+
+  return [...curated, ...fallback];
+}
+
+/**
+ * Ensures there is an active weekly plan for the week containing `dateKey`.
+ * Picks the first topic in settings.topicOrder when creating a fresh plan,
+ * or advances past the previous week's topic.
+ */
+export async function ensureWeeklyPlan(
+  store: CoachStore,
+  dateKey: string
+): Promise<WeeklyPlan> {
+  const weekStart = getWeekStartIst(dateKey);
+  const existing = await store.getWeeklyPlan(weekStart);
+  const topics = await store.listTopics();
+  const topicMap = new Map(topics.map((t) => [t.topicSlug, t.name]));
+
+  if (existing) {
+    return {
+      ...existing,
+      topicName: topicMap.get(existing.topicSlug) ?? existing.topicSlug,
+    };
+  }
+
+  const settings = await store.getSettings();
+  const order = settings.topicOrder.length > 0
+    ? settings.topicOrder
+    : DEFAULT_TOPICS.map((t) => t.topicSlug);
+
+  const prevWeekStart = addDays(weekStart, -7);
+  const prevPlan = await store.getWeeklyPlan(prevWeekStart);
+  let nextTopicSlug = order[0];
+  if (prevPlan) {
+    const idx = order.indexOf(prevPlan.topicSlug);
+    nextTopicSlug = idx >= 0 ? order[(idx + 1) % order.length] : order[0];
+  }
+
+  const now = new Date().toISOString();
+  const plan: WeeklyPlan = {
+    weekStart,
+    topicSlug: nextTopicSlug,
+    topicName: topicMap.get(nextTopicSlug) ?? nextTopicSlug,
+    status: 'active',
+    summaryText: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await store.upsertWeeklyPlan(plan);
+  return plan;
+}
+
+/**
+ * Hydrates DailyAssignments with Problem metadata and SolvedRecord status.
+ */
+export async function hydrateAssignments(
+  store: CoachStore,
+  assignments: DailyAssignment[]
+): Promise<DailyAssignment[]> {
+  if (assignments.length === 0) return [];
+  const problems = await store.listProblems();
+  const problemMap = new Map(problems.map((p) => [p.slug, p]));
+  const solved = await store.listSolvedRecords();
+  const solvedMap = new Map(solved.map((s) => [s.slug, s]));
+  return assignments
+    .sort((a, b) => a.position - b.position)
+    .map((a) => ({
+      ...a,
+      problem: problemMap.get(a.slug),
+      solvedRecord: solvedMap.get(a.slug) ?? null,
+    }));
+}
+
+/**
+ * Reconciles pending daily assignments and active revisions against solved records.
+ * - For `new` and `carry_over` assignments: marks solved if record is solved.
+ * - For `revision` assignments: ONLY marks solved if `lastAcceptedAt > scheduledAt`
+ *   so a previously solved problem requires a genuinely NEW accepted submission.
+ */
+export async function reconcileSolvedAssignments(
+  store: CoachStore,
+  nowIso: string = new Date().toISOString()
+): Promise<string[]> {
+  const solvedList = await store.listSolvedRecords();
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const todayKey = getIstDateKey(new Date(nowIso));
+  const recentAssignments = await store.listAssignmentsInRange(addDays(todayKey, -30), todayKey);
+  const revisions = await store.listRevisions();
+  const revisionMap = new Map(revisions.map((r) => [r.id, r]));
+  const newlyMarked: string[] = [];
+
+  for (const item of recentAssignments) {
+    if (item.status !== 'pending') continue;
+    const rec = solvedMap.get(item.slug);
+    if (!rec || rec.status !== 'solved') continue;
+
+    if (item.source === 'revision') {
+      const acceptedAt = rec.lastAcceptedAt;
+      if (acceptedAt && new Date(acceptedAt).getTime() > new Date(item.scheduledAt).getTime()) {
+        await store.upsertAssignment({
+          ...item,
+          status: 'solved',
+          completedAt: acceptedAt,
+        });
+        newlyMarked.push(item.slug);
+        if (item.revisionId) {
+          const rev = revisionMap.get(item.revisionId);
+          if (rev && rev.status !== 'completed') {
+            await store.upsertRevision({
+              ...rev,
+              status: 'completed',
+              completedAt: acceptedAt,
+            });
+            // Advance to next spaced revision stage (3 -> 7 -> 21) if not yet at stage 3
+            if (rev.stage < 3) {
+              const nextStage = rev.stage + 1;
+              const due = addDays(getIstDateKey(new Date(acceptedAt)), getRevisionIntervalDays(nextStage));
+              await store.upsertRevision({
+                id: makeId('rev'),
+                slug: rev.slug,
+                stage: nextStage,
+                dueDate: due,
+                scheduledAt: acceptedAt,
+                reason: rev.reason,
+                status: 'pending',
+                completedAt: null,
+              });
+            }
+          }
+        }
+      }
+    } else {
+      await store.upsertAssignment({
+        ...item,
+        status: 'solved',
+        completedAt: rec.lastAcceptedAt ?? nowIso,
+      });
+      newlyMarked.push(item.slug);
+    }
+  }
+
+  return newlyMarked;
+}
+
+/**
+ * Schedules a spaced revision (3d, 7d, 21d) if one isn't already pending/assigned.
+ */
+export async function scheduleRevision(
+  store: CoachStore,
+  slug: string,
+  reason: RevisionReason,
+  dateKey: string = getIstDateKey(),
+  stage = 1,
+  nowIso: string = new Date().toISOString()
+): Promise<RevisionItem> {
+  const existing = await store.listRevisions();
+  const active = existing.find(
+    (r) => r.slug === slug && (r.status === 'pending' || r.status === 'assigned')
+  );
+  if (active) {
+    return active;
+  }
+  const intervalDays = getRevisionIntervalDays(stage);
+  const item: RevisionItem = {
+    id: makeId('rev'),
+    slug,
+    stage,
+    dueDate: addDays(dateKey, intervalDays),
+    scheduledAt: nowIso,
+    reason,
+    status: 'pending',
+    completedAt: null,
+  };
+  await store.upsertRevision(item);
+  return item;
+}
+
+/**
+ * Generates or returns today's daily plan (2-3 problems max).
+ * Order of priority:
+ * 1. Carry-over unfinished problems from previous days (capped at 3 total)
+ * 2. Due revision problems (preferring at most 1 slot when new problems are available)
+ * 3. New unsolved free problems from this week's topic (with tag fallback)
+ */
+export async function ensureDailyPlan(
+  store: CoachStore,
+  dateKey: string = getIstDateKey(),
+  nowIso: string = new Date().toISOString()
+): Promise<DailyAssignment[]> {
+  await reconcileSolvedAssignments(store, nowIso);
+  const settings = await store.getSettings();
+  const targetCount = Math.min(3, Math.max(2, settings.dailyTarget || 3));
+  const weekPlan = await ensureWeeklyPlan(store, dateKey);
+
+  const existing = await store.listAssignmentsByDate(dateKey);
+  if (existing.length > 0) {
+    return hydrateAssignments(store, existing);
+  }
+
+  const problems = await store.listProblems();
+  const solvedList = await store.listSolvedRecords();
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const picked: DailyAssignment[] = [];
+  const chosenSlugs = new Set<string>();
+
+  // 1. Carry over unfinished problems from previous days (never exceed 3 total)
+  const carryCandidates = await store.listPendingAssignmentsBefore(dateKey);
+  const seenCarrySlugs = new Set<string>();
+  const orderedCarry = [...carryCandidates].sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.position - b.position);
+
+  for (const prev of orderedCarry) {
+    if (picked.length >= 3) break;
+    if (seenCarrySlugs.has(prev.slug)) {
+      // Mark duplicate older pending slot skipped so it does not linger
+      await store.upsertAssignment({ ...prev, status: 'skipped' });
+      continue;
+    }
+    const rec = solvedMap.get(prev.slug);
+    if (prev.source !== 'revision' && rec?.status === 'solved') {
+      await store.upsertAssignment({
+        ...prev,
+        status: 'solved',
+        completedAt: rec.lastAcceptedAt ?? nowIso,
+      });
+      continue;
+    }
+    seenCarrySlugs.add(prev.slug);
+    chosenSlugs.add(prev.slug);
+    const carried: DailyAssignment = {
+      id: makeId('asgn'),
+      dateKey,
+      slug: prev.slug,
+      source: prev.source === 'revision' ? 'revision' : 'carry_over',
+      status: 'pending',
+      carryOverFrom: prev.dateKey,
+      revisionId: prev.revisionId,
+      revisionStage: prev.revisionStage,
+      scheduledAt: prev.source === 'revision' ? prev.scheduledAt : nowIso,
+      completedAt: null,
+      position: picked.length,
+      notes: prev.notes,
+    };
+    await store.upsertAssignment(carried);
+    // Mark previous day's slot as skipped/moved to avoid duplicate carry-over tomorrow
+    await store.upsertAssignment({ ...prev, status: 'skipped' });
+    picked.push(carried);
+  }
+
+  // 2. Include due revision if room remains (keep mostly new: reserve up to 1 slot if target >= 2)
+  const dueRevisions = await store.listDueRevisions(dateKey);
+  const maxRevisionSlots = picked.length === 0 ? 1 : targetCount - picked.length >= 2 ? 1 : 0;
+  let revAdded = 0;
+  for (const rev of dueRevisions) {
+    if (picked.length >= targetCount || revAdded >= maxRevisionSlots) break;
+    if (chosenSlugs.has(rev.slug)) continue;
+    chosenSlugs.add(rev.slug);
+    const revAsgn: DailyAssignment = {
+      id: makeId('asgn'),
+      dateKey,
+      slug: rev.slug,
+      source: 'revision',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: rev.id,
+      revisionStage: rev.stage,
+      scheduledAt: nowIso,
+      completedAt: null,
+      position: picked.length,
+      notes: `Revision stage ${rev.stage} (${getRevisionIntervalDays(rev.stage)}d)`,
+    };
+    await store.upsertAssignment(revAsgn);
+    await store.upsertRevision({ ...rev, status: 'assigned' });
+    picked.push(revAsgn);
+    revAdded++;
+  }
+
+  // 3. Fill remaining slots with unsolved free problems from this week's topic
+  const newCandidates = selectCandidatesForTopic(
+    weekPlan.topicSlug,
+    problems,
+    solvedMap,
+    chosenSlugs
+  );
+  for (const prob of newCandidates) {
+    if (picked.length >= targetCount) break;
+    chosenSlugs.add(prob.slug);
+    const asgn: DailyAssignment = {
+      id: makeId('asgn'),
+      dateKey,
+      slug: prob.slug,
+      source: 'new',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: nowIso,
+      completedAt: null,
+      position: picked.length,
+      notes: null,
+    };
+    await store.upsertAssignment(asgn);
+    picked.push(asgn);
+  }
+
+  return hydrateAssignments(store, picked);
+}
+
+/**
+ * Replaces the current week's topic and replans pending `new` slots for today
+ * (preserving already-solved items and active revisions).
+ */
+export async function setWeekTopicAndReplan(
+  store: CoachStore,
+  topicSlug: string,
+  dateKey: string = getIstDateKey(),
+  nowIso: string = new Date().toISOString()
+): Promise<{ plan: WeeklyPlan; today: DailyAssignment[]; replacedCount: number }> {
+  const topics = await store.listTopics();
+  const topic = topics.find((t) => t.topicSlug === topicSlug);
+  if (!topic) {
+    throw new Error(`Unknown topic "${topicSlug}".`);
+  }
+
+  const weekStart = getWeekStartIst(dateKey);
+  const existing = await store.getWeeklyPlan(weekStart);
+  const plan: WeeklyPlan = {
+    weekStart,
+    topicSlug: topic.topicSlug,
+    topicName: topic.name,
+    status: 'active',
+    summaryText: existing?.summaryText ?? null,
+    createdAt: existing?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+  };
+  await store.upsertWeeklyPlan(plan);
+
+  const todayExisting = await store.listAssignmentsByDate(dateKey);
+  const problems = await store.listProblems();
+  const solvedList = await store.listSolvedRecords();
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const settings = await store.getSettings();
+  const targetCount = Math.min(3, Math.max(2, settings.dailyTarget || 3));
+
+  const kept: DailyAssignment[] = [];
+  const usedSlugs = new Set<string>();
+  let replacedCount = 0;
+
+  for (const item of todayExisting) {
+    if (item.status === 'solved' || item.source === 'revision') {
+      kept.push(item);
+      usedSlugs.add(item.slug);
+    } else if (item.status === 'pending') {
+      await store.deleteAssignment(item.id);
+      replacedCount++;
+    } else {
+      kept.push(item);
+      usedSlugs.add(item.slug);
+    }
+  }
+
+  const activeCount = kept.filter((k) => k.status !== 'skipped').length;
+  const needed = Math.max(0, targetCount - activeCount);
+  const candidates = selectCandidatesForTopic(topic.topicSlug, problems, solvedMap, usedSlugs);
+
+  for (let i = 0; i < Math.min(needed, candidates.length); i++) {
+    const asgn: DailyAssignment = {
+      id: makeId('asgn'),
+      dateKey,
+      slug: candidates[i].slug,
+      source: 'new',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: nowIso,
+      completedAt: null,
+      position: kept.length + i,
+      notes: null,
+    };
+    await store.upsertAssignment(asgn);
+    kept.push(asgn);
+  }
+
+  const hydrated = await hydrateAssignments(store, await store.listAssignmentsByDate(dateKey));
+  return { plan, today: hydrated, replacedCount };
+}
+
+/**
+ * Swaps one assigned problem on `dateKey` for the next unsolved free problem in this week's topic.
+ */
+export async function swapAssignedProblem(
+  store: CoachStore,
+  slugOrId: string,
+  dateKey: string = getIstDateKey(),
+  nowIso: string = new Date().toISOString()
+): Promise<{ removed: DailyAssignment; added: DailyAssignment | null; today: DailyAssignment[] }> {
+  const todayList = await store.listAssignmentsByDate(dateKey);
+  const target = todayList.find(
+    (a) => (a.id === slugOrId || a.slug === slugOrId) && a.status === 'pending'
+  );
+  if (!target) {
+    throw new Error(`No pending assignment matching "${slugOrId}" found for today.`);
+  }
+
+  const weekPlan = await ensureWeeklyPlan(store, dateKey);
+  const problems = await store.listProblems();
+  const solvedList = await store.listSolvedRecords();
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const exclude = new Set(todayList.map((a) => a.slug));
+  exclude.add(target.slug);
+
+  const candidates = selectCandidatesForTopic(weekPlan.topicSlug, problems, solvedMap, exclude);
+  const replacement = candidates[0] ?? null;
+
+  await store.upsertAssignment({ ...target, status: 'skipped' });
+
+  let added: DailyAssignment | null = null;
+  if (replacement) {
+    added = {
+      id: makeId('asgn'),
+      dateKey,
+      slug: replacement.slug,
+      source: 'new',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: nowIso,
+      completedAt: null,
+      position: target.position,
+      notes: null,
+    };
+    await store.upsertAssignment(added);
+  }
+
+  const hydrated = await hydrateAssignments(store, await store.listAssignmentsByDate(dateKey));
+  return {
+    removed: target,
+    added: added ? hydrated.find((a) => a.id === added!.id) ?? added : null,
+    today: hydrated,
+  };
+}
+
+/**
+ * Skips all pending problems for today (or one specific slug).
+ */
+export async function skipTodayProblems(
+  store: CoachStore,
+  dateKey: string = getIstDateKey(),
+  slug?: string
+): Promise<{ skippedCount: number; today: DailyAssignment[] }> {
+  const list = await store.listAssignmentsByDate(dateKey);
+  let skippedCount = 0;
+  for (const item of list) {
+    if (item.status !== 'pending') continue;
+    if (slug && item.slug !== slug && item.id !== slug) continue;
+    await store.upsertAssignment({ ...item, status: 'skipped' });
+    skippedCount++;
+  }
+  const hydrated = await hydrateAssignments(store, await store.listAssignmentsByDate(dateKey));
+  return { skippedCount, today: hydrated };
+}
+
+/**
+ * Marks a problem as too hard and schedules spaced revision starting in 3 days.
+ */
+export async function markProblemHard(
+  store: CoachStore,
+  slugOrId: string,
+  dateKey: string = getIstDateKey(),
+  nowIso: string = new Date().toISOString()
+): Promise<{ revision: RevisionItem; slug: string }> {
+  const todayList = await store.listAssignmentsByDate(dateKey);
+  const matched = todayList.find((a) => a.id === slugOrId || a.slug === slugOrId);
+  const slug = matched?.slug ?? slugOrId;
+  const problem = await store.getProblem(slug);
+  if (!problem) {
+    throw new Error(`Problem "${slug}" not found.`);
+  }
+  const revision = await scheduleRevision(store, slug, 'marked_hard', dateKey, 1, nowIso);
+  if (matched && !matched.notes) {
+    await store.upsertAssignment({
+      ...matched,
+      notes: `Marked hard — revision due ${revision.dueDate}`,
+    });
+  }
+  return { revision, slug };
+}
+
+/**
+ * Computes comprehensive progress statistics, weak areas, and current streak.
+ */
+export async function computeProgress(
+  store: CoachStore,
+  dateKey: string = getIstDateKey()
+): Promise<ProgressSummary> {
+  const weekPlan = await ensureWeeklyPlan(store, dateKey);
+  const weekStart = weekPlan.weekStart;
+  const weekEnd = addDays(weekStart, 6);
+  const weekAssignments = await hydrateAssignments(
+    store,
+    await store.listAssignmentsInRange(weekStart, weekEnd)
+  );
+
+  const problems = await store.listProblems();
+  const solvedList = await store.listSolvedRecords();
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const topics = await store.listTopics();
+  const revisions = await store.listRevisions();
+  const settings = await store.getSettings();
+  const problemMap = new Map(problems.map((p) => [p.slug, p]));
+
+  let easySolved = 0;
+  let mediumSolved = 0;
+  let hardSolved = 0;
+  let easyTotal = 0;
+  let mediumTotal = 0;
+  let hardTotal = 0;
+  let attempted = 0;
+
+  for (const p of problems) {
+    if (p.difficulty === 'Easy') easyTotal++;
+    else if (p.difficulty === 'Medium') mediumTotal++;
+    else hardTotal++;
+
+    const rec = solvedMap.get(p.slug);
+    if (rec?.status === 'solved') {
+      if (p.difficulty === 'Easy') easySolved++;
+      else if (p.difficulty === 'Medium') mediumSolved++;
+      else hardSolved++;
+    } else if (rec?.status === 'attempted') {
+      attempted++;
+    }
+  }
+
+  // Also count solved records outside catalog just in case
+  const solvedCount = easySolved + mediumSolved + hardSolved;
+
+  const topicRows: TopicProgressRow[] = topics.map((t) => {
+    const topicProblems = problems.filter((p) => p.curatedTopic === t.topicSlug);
+    const solvedInTopic = topicProblems.filter((p) => solvedMap.get(p.slug)?.status === 'solved').length;
+    const attemptedInTopic = topicProblems.filter((p) => solvedMap.get(p.slug)?.status === 'attempted').length;
+    const pendingRev = revisions.filter(
+      (r) =>
+        (r.status === 'pending' || r.status === 'assigned') &&
+        problemMap.get(r.slug)?.curatedTopic === t.topicSlug
+    ).length;
+
+    const patternRows = t.patterns.map((pat) => {
+      const inPat = topicProblems.filter((p) => p.curatedPattern === pat);
+      const solvedPat = inPat.filter((p) => solvedMap.get(p.slug)?.status === 'solved').length;
+      return { name: pat, solved: solvedPat, total: inPat.length };
+    });
+
+    return {
+      topicSlug: t.topicSlug,
+      name: t.name,
+      solvedCount: solvedInTopic,
+      totalCurated: topicProblems.length,
+      attemptedCount: attemptedInTopic,
+      pendingRevisionCount: pendingRev,
+      patterns: patternRows,
+    };
+  });
+
+  // Compute weak areas based on failed attempts and pending revisions
+  const weakAreas: Array<{ topicName: string; reason: string; count: number }> = [];
+  for (const row of topicRows) {
+    if (row.pendingRevisionCount > 0) {
+      weakAreas.push({
+        topicName: row.name,
+        reason: 'Pending revisions',
+        count: row.pendingRevisionCount,
+      });
+    } else if (row.attemptedCount > 0) {
+      weakAreas.push({
+        topicName: row.name,
+        reason: 'Attempted without solve',
+        count: row.attemptedCount,
+      });
+    }
+  }
+  weakAreas.sort((a, b) => b.count - a.count);
+
+  // Compute daily streak from completed assignment dates and solved dates
+  const completedDateSet = new Set(await store.listAllCompletedAssignmentDates());
+  for (const rec of solvedList) {
+    if (rec.status === 'solved' && rec.lastAcceptedAt) {
+      completedDateSet.add(getIstDateKey(new Date(rec.lastAcceptedAt)));
+    }
+  }
+
+  let streakDays = 0;
+  let cursor = completedDateSet.has(dateKey) ? dateKey : addDays(dateKey, -1);
+  while (completedDateSet.has(cursor)) {
+    streakDays++;
+    cursor = addDays(cursor, -1);
+  }
+
+  const sortedDates = Array.from(completedDateSet).sort();
+  let longestStreakDays = 0;
+  let running = 0;
+  let prev: string | null = null;
+  for (const d of sortedDates) {
+    if (prev && diffDays(d, prev) === 1) {
+      running++;
+    } else {
+      running = 1;
+    }
+    if (running > longestStreakDays) longestStreakDays = running;
+    prev = d;
+  }
+
+  const revisionsDue = revisions
+    .filter((r) => r.status === 'pending' || r.status === 'assigned')
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+    .map((r) => ({ ...r, problem: problemMap.get(r.slug) }));
+
+  return {
+    weekPlan,
+    weekAssignments,
+    weekStats: {
+      assigned: weekAssignments.filter((a) => a.status !== 'skipped').length,
+      solved: weekAssignments.filter((a) => a.status === 'solved').length,
+      skipped: weekAssignments.filter((a) => a.status === 'skipped').length,
+      pending: weekAssignments.filter((a) => a.status === 'pending').length,
+    },
+    totals: {
+      solved: solvedCount,
+      attempted,
+      easySolved,
+      mediumSolved,
+      hardSolved,
+      easyTotal,
+      mediumTotal,
+      hardTotal,
+      profileTotalSolved: settings.profileTotalSolved,
+    },
+    streakDays,
+    longestStreakDays,
+    topics: topicRows,
+    weakAreas: weakAreas.slice(0, 5),
+    revisionsDue,
+  };
+}
+
+/**
+ * Generates Sunday evening summary and creates next week's weekly plan.
+ */
+export async function finalizeWeekAndPlanNext(
+  store: CoachStore,
+  sundayDateKey: string = getIstDateKey()
+): Promise<{ summary: string; nextPlan: WeeklyPlan }> {
+  const currentPlan = await ensureWeeklyPlan(store, sundayDateKey);
+  const weekEnd = addDays(currentPlan.weekStart, 6);
+  const weekAssignments = await store.listAssignmentsInRange(currentPlan.weekStart, weekEnd);
+  const solvedCount = weekAssignments.filter((a) => a.status === 'solved').length;
+  const activeCount = weekAssignments.filter((a) => a.status !== 'skipped').length;
+
+  const settings = await store.getSettings();
+  const order = settings.topicOrder.length > 0
+    ? settings.topicOrder
+    : DEFAULT_TOPICS.map((t) => t.topicSlug);
+  const topics = await store.listTopics();
+  const topicMap = new Map(topics.map((t) => [t.topicSlug, t.name]));
+
+  const currentIdx = order.indexOf(currentPlan.topicSlug);
+  const nextSlug = currentIdx >= 0 ? order[(currentIdx + 1) % order.length] : order[0];
+  const nextName = topicMap.get(nextSlug) ?? nextSlug;
+
+  const summary = `Week of ${currentPlan.weekStart} (${currentPlan.topicName}): solved ${solvedCount}/${activeCount} assigned problems. Next week's topic: ${nextName}.`;
+  const now = new Date().toISOString();
+
+  await store.upsertWeeklyPlan({
+    ...currentPlan,
+    status: 'completed',
+    summaryText: summary,
+    updatedAt: now,
+  });
+
+  const nextWeekStart = addDays(currentPlan.weekStart, 7);
+  const existingNext = await store.getWeeklyPlan(nextWeekStart);
+  const nextPlan: WeeklyPlan = existingNext ?? {
+    weekStart: nextWeekStart,
+    topicSlug: nextSlug,
+    topicName: nextName,
+    status: 'active',
+    summaryText: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await store.upsertWeeklyPlan(nextPlan);
+
+  return { summary, nextPlan };
+}

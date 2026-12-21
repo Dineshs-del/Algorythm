@@ -1,0 +1,6 @@
+{
+  "name": "LeetCode Coach",
+  "description": "Single-user LeetCode study coach with automatic GraphQL sync, IST-aware weekly planning, spaced revision, Web Push reminders, streaming Gemini agent, and MCP server.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

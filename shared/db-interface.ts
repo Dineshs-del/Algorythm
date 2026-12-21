@@ -1,0 +1,81 @@
+import type {
+  ChatMessage,
+  CoachSettings,
+  DailyAssignment,
+  Problem,
+  PushSubscriptionRecord,
+  RevisionItem,
+  SolvedRecord,
+  SubmissionRecord,
+  SyncLogEntry,
+  TopicDefinition,
+  WeeklyPlan,
+} from './types.ts';
+
+export interface CoachStore {
+  // Seed & metadata
+  ensureSeeded(): Promise<void>;
+
+  // Topics & Problems
+  listTopics(): Promise<TopicDefinition[]>;
+  listProblems(): Promise<Problem[]>;
+  getProblem(slug: string): Promise<Problem | null>;
+  upsertProblem(problem: Problem): Promise<void>;
+
+  // Solved & submissions
+  listSolvedRecords(): Promise<SolvedRecord[]>;
+  getSolvedRecord(slug: string): Promise<SolvedRecord | null>;
+  upsertSolvedRecord(record: SolvedRecord): Promise<void>;
+  insertSubmission(sub: SubmissionRecord): Promise<boolean>; // returns true if newly inserted
+  listRecentSubmissions(slug?: string, limit?: number): Promise<SubmissionRecord[]>;
+
+  // Weekly Plans
+  getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null>;
+  upsertWeeklyPlan(plan: WeeklyPlan): Promise<void>;
+  listWeeklyPlans(limit?: number): Promise<WeeklyPlan[]>;
+
+  // Daily Assignments
+  listAssignmentsByDate(dateKey: string): Promise<DailyAssignment[]>;
+  listAssignmentsInRange(startDate: string, endDate: string): Promise<DailyAssignment[]>;
+  listPendingAssignmentsBefore(dateKey: string): Promise<DailyAssignment[]>;
+  listAllCompletedAssignmentDates(): Promise<string[]>;
+  getAssignment(id: string): Promise<DailyAssignment | null>;
+  upsertAssignment(item: DailyAssignment): Promise<void>;
+  deleteAssignment(id: string): Promise<void>;
+
+  // Revisions
+  listRevisions(): Promise<RevisionItem[]>;
+  listDueRevisions(dateKey: string): Promise<RevisionItem[]>;
+  getRevision(id: string): Promise<RevisionItem | null>;
+  upsertRevision(item: RevisionItem): Promise<void>;
+
+  // Chat
+  listChatMessages(limit?: number): Promise<ChatMessage[]>;
+  appendChatMessage(msg: ChatMessage): Promise<void>;
+  clearChatMessages(): Promise<void>;
+
+  // Push subscriptions
+  listPushSubscriptions(): Promise<PushSubscriptionRecord[]>;
+  upsertPushSubscription(sub: PushSubscriptionRecord): Promise<void>;
+  deletePushSubscription(endpoint: string): Promise<void>;
+
+  // Settings
+  getSettings(): Promise<CoachSettings>;
+  updateSettings(patch: Partial<CoachSettings>): Promise<CoachSettings>;
+
+  // Sync log
+  insertSyncLog(entry: SyncLogEntry): Promise<void>;
+  updateSyncLog(entry: SyncLogEntry): Promise<void>;
+  listSyncLogs(limit?: number): Promise<SyncLogEntry[]>;
+
+  // Notification deduplication
+  hasNotificationBeenSent(dedupeKey: string): Promise<boolean>;
+  recordNotificationSent(dedupeKey: string, kind: string, recipientCount: number): Promise<void>;
+
+  // Auth & sessions
+  getAuthConfig(): Promise<{ passphraseHash: string; salt: string; updatedAt: string } | null>;
+  setAuthConfig(passphraseHash: string, salt: string): Promise<void>;
+  createSession(tokenHash: string, expiresAt: string): Promise<void>;
+  hasValidSession(tokenHash: string, nowIso: string): Promise<boolean>;
+  deleteSession(tokenHash: string): Promise<void>;
+}

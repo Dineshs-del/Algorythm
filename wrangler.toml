@@ -1,0 +1,29 @@
+name = "leetcode-coach"
+main = "worker/index.ts"
+compatibility_date = "2026-01-15"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "leetcode-coach-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+GEMINI_MODEL = "gemini-helium"
+VAPID_SUBJECT = "mailto:you@example.com"
+
+# Set all secrets with `wrangler secret put <NAME>`:
+#   LEETCODE_SESSION
+#   LEETCODE_CSRF_TOKEN
+#   GEMINI_API_KEY
+#   APP_PASSPHRASE
+#   MCP_TOKEN
+#   VAPID_PUBLIC_KEY
+#   VAPID_PRIVATE_KEY

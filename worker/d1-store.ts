@@ -1,0 +1,502 @@
+import type { CoachStore } from '../shared/db-interface.ts';
+import { DEFAULT_TOPICS, SEED_PROBLEMS } from '../shared/seed.ts';
+import type {
+  ChatMessage,
+  CoachSettings,
+  DailyAssignment,
+  Difficulty,
+  Problem,
+  PushSubscriptionRecord,
+  RevisionItem,
+  RevisionReason,
+  RevisionStatus,
+  SolvedRecord,
+  SolvedStatus,
+  SubmissionRecord,
+  SyncLogEntry,
+  TopicDefinition,
+  WeeklyPlan,
+} from '../shared/types.ts';
+
+interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<{ success: boolean; meta?: { changes?: number } }>;
+}
+
+export interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+}
+
+const DEFAULT_SETTINGS: CoachSettings = {
+  topicOrder: DEFAULT_TOPICS.map((t) => t.topicSlug),
+  dailyTarget: 3,
+  morningReminderTime: '08:00',
+  eveningReminderTime: '21:00',
+  sundaySummaryTime: '19:00',
+  timezone: 'Asia/Kolkata',
+  importCursorSkip: 0,
+  importCompleted: false,
+  authWarning: null,
+  lastCookieWarningNotifiedAt: null,
+  lastSuccessfulSyncAt: null,
+  leetcodeUsername: null,
+  profileTotalSolved: null,
+};
+
+function parseArr<T>(raw: unknown): T[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const val = JSON.parse(raw);
+    return Array.isArray(val) ? (val as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export class D1CoachStore implements CoachStore {
+  constructor(private readonly db: D1Database) {}
+
+  async ensureSeeded(): Promise<void> {
+    for (const t of DEFAULT_TOPICS) {
+      await this.db
+        .prepare(
+          `INSERT INTO topic_lists (topic_slug, name, sort_order, patterns)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(topic_slug) DO UPDATE SET name = excluded.name, sort_order = excluded.sort_order, patterns = excluded.patterns`
+        )
+        .bind(t.topicSlug, t.name, t.sortOrder, JSON.stringify(t.patterns))
+        .run();
+    }
+
+    const counters = new Map<string, number>();
+    for (const p of SEED_PROBLEMS) {
+      const ord = (counters.get(p.topicSlug) ?? 0) + 1;
+      counters.set(p.topicSlug, ord);
+      await this.db
+        .prepare(
+          `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL)
+           ON CONFLICT(slug) DO UPDATE SET curated_topic = excluded.curated_topic, curated_pattern = excluded.curated_pattern, curated_order = excluded.curated_order`
+        )
+        .bind(p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.tags), p.topicSlug, p.pattern, ord)
+        .run();
+    }
+
+    const existing = await this.db.prepare('SELECT key FROM settings LIMIT 1').first();
+    if (!existing) {
+      const now = new Date().toISOString();
+      for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+        await this.db
+          .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+          .bind(k, JSON.stringify(v), now)
+          .run();
+      }
+    }
+  }
+
+  async listTopics(): Promise<TopicDefinition[]> {
+    const { results } = await this.db
+      .prepare('SELECT topic_slug, name, sort_order, patterns FROM topic_lists ORDER BY sort_order ASC')
+      .all();
+    return results.map((r) => ({
+      topicSlug: String(r.topic_slug),
+      name: String(r.name),
+      sortOrder: Number(r.sort_order),
+      patterns: parseArr<string>(r.patterns),
+    }));
+  }
+
+  async listProblems(): Promise<Problem[]> {
+    const { results } = await this.db.prepare('SELECT * FROM problems').all();
+    return results.map((r) => ({
+      slug: String(r.slug),
+      frontendId: r.frontend_id == null ? null : Number(r.frontend_id),
+      title: String(r.title),
+      difficulty: String(r.difficulty) as Difficulty,
+      topicTags: parseArr<string>(r.topic_tags),
+      paidOnly: Number(r.paid_only) === 1,
+      curatedTopic: r.curated_topic ? String(r.curated_topic) : null,
+      curatedPattern: r.curated_pattern ? String(r.curated_pattern) : null,
+      curatedOrder: r.curated_order == null ? null : Number(r.curated_order),
+      validatedAt: r.validated_at ? String(r.validated_at) : null,
+    }));
+  }
+
+  async getProblem(slug: string): Promise<Problem | null> {
+    const r = await this.db.prepare('SELECT * FROM problems WHERE slug = ?').bind(slug).first();
+    if (!r) return null;
+    return {
+      slug: String(r.slug),
+      frontendId: r.frontend_id == null ? null : Number(r.frontend_id),
+      title: String(r.title),
+      difficulty: String(r.difficulty) as Difficulty,
+      topicTags: parseArr<string>(r.topic_tags),
+      paidOnly: Number(r.paid_only) === 1,
+      curatedTopic: r.curated_topic ? String(r.curated_topic) : null,
+      curatedPattern: r.curated_pattern ? String(r.curated_pattern) : null,
+      curatedOrder: r.curated_order == null ? null : Number(r.curated_order),
+      validatedAt: r.validated_at ? String(r.validated_at) : null,
+    };
+  }
+
+  async upsertProblem(p: Problem): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           frontend_id = COALESCE(excluded.frontend_id, problems.frontend_id),
+           title = excluded.title, difficulty = excluded.difficulty,
+           topic_tags = excluded.topic_tags, paid_only = excluded.paid_only,
+           validated_at = COALESCE(excluded.validated_at, problems.validated_at)`
+      )
+      .bind(
+        p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.topicTags),
+        p.paidOnly ? 1 : 0, p.curatedTopic, p.curatedPattern, p.curatedOrder, p.validatedAt
+      )
+      .run();
+  }
+
+  async listSolvedRecords(): Promise<SolvedRecord[]> {
+    const { results } = await this.db.prepare('SELECT * FROM solved_records').all();
+    return results.map((r) => ({
+      slug: String(r.slug),
+      status: String(r.status) as SolvedStatus,
+      firstAcceptedAt: r.first_accepted_at ? String(r.first_accepted_at) : null,
+      lastAcceptedAt: r.last_accepted_at ? String(r.last_accepted_at) : null,
+      failedAttempts: Number(r.failed_attempts ?? 0),
+      lastFailedAt: r.last_failed_at ? String(r.last_failed_at) : null,
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async getSolvedRecord(slug: string): Promise<SolvedRecord | null> {
+    const r = await this.db.prepare('SELECT * FROM solved_records WHERE slug = ?').bind(slug).first();
+    if (!r) return null;
+    return {
+      slug: String(r.slug),
+      status: String(r.status) as SolvedStatus,
+      firstAcceptedAt: r.first_accepted_at ? String(r.first_accepted_at) : null,
+      lastAcceptedAt: r.last_accepted_at ? String(r.last_accepted_at) : null,
+      failedAttempts: Number(r.failed_attempts ?? 0),
+      lastFailedAt: r.last_failed_at ? String(r.last_failed_at) : null,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async upsertSolvedRecord(r: SolvedRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO solved_records (slug, status, first_accepted_at, last_accepted_at, failed_attempts, last_failed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           status = excluded.status,
+           first_accepted_at = COALESCE(solved_records.first_accepted_at, excluded.first_accepted_at),
+           last_accepted_at = COALESCE(excluded.last_accepted_at, solved_records.last_accepted_at),
+           failed_attempts = MAX(solved_records.failed_attempts, excluded.failed_attempts),
+           last_failed_at = COALESCE(excluded.last_failed_at, solved_records.last_failed_at),
+           updated_at = excluded.updated_at`
+      )
+      .bind(r.slug, r.status, r.firstAcceptedAt, r.lastAcceptedAt, r.failedAttempts, r.lastFailedAt, r.updatedAt)
+      .run();
+  }
+
+  async insertSubmission(s: SubmissionRecord): Promise<boolean> {
+    const res = await this.db
+      .prepare('INSERT OR IGNORE INTO submissions (id, slug, status_display, submitted_at, lang, is_accepted) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(s.id, s.slug, s.statusDisplay, s.submittedAt, s.lang, s.isAccepted ? 1 : 0)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  async listRecentSubmissions(slug?: string, limit = 50): Promise<SubmissionRecord[]> {
+    const stmt = slug
+      ? this.db.prepare('SELECT * FROM submissions WHERE slug = ? ORDER BY submitted_at DESC LIMIT ?').bind(slug, limit)
+      : this.db.prepare('SELECT * FROM submissions ORDER BY submitted_at DESC LIMIT ?').bind(limit);
+    const { results } = await stmt.all();
+    return results.map((r) => ({
+      id: String(r.id),
+      slug: String(r.slug),
+      statusDisplay: String(r.status_display),
+      submittedAt: String(r.submitted_at),
+      lang: r.lang ? String(r.lang) : null,
+      isAccepted: Number(r.is_accepted) === 1,
+    }));
+  }
+
+  async getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null> {
+    const r = await this.db.prepare('SELECT * FROM weekly_plans WHERE week_start = ?').bind(weekStart).first();
+    if (!r) return null;
+    return {
+      weekStart: String(r.week_start),
+      topicSlug: String(r.topic_slug),
+      status: String(r.status) as WeeklyPlan['status'],
+      summaryText: r.summary_text ? String(r.summary_text) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async upsertWeeklyPlan(plan: WeeklyPlan): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO weekly_plans (week_start, topic_slug, status, summary_text, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(week_start) DO UPDATE SET topic_slug = excluded.topic_slug, status = excluded.status, summary_text = excluded.summary_text, updated_at = excluded.updated_at`
+      )
+      .bind(plan.weekStart, plan.topicSlug, plan.status, plan.summaryText, plan.createdAt, plan.updatedAt)
+      .run();
+  }
+
+  async listWeeklyPlans(limit = 12): Promise<WeeklyPlan[]> {
+    const { results } = await this.db.prepare('SELECT * FROM weekly_plans ORDER BY week_start DESC LIMIT ?').bind(limit).all();
+    return results.map((r) => ({
+      weekStart: String(r.week_start),
+      topicSlug: String(r.topic_slug),
+      status: String(r.status) as WeeklyPlan['status'],
+      summaryText: r.summary_text ? String(r.summary_text) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  private mapAssignment(r: Record<string, unknown>): DailyAssignment {
+    return {
+      id: String(r.id),
+      dateKey: String(r.date_key),
+      slug: String(r.slug),
+      source: String(r.source) as DailyAssignment['source'],
+      status: String(r.status) as DailyAssignment['status'],
+      carryOverFrom: r.carry_over_from ? String(r.carry_over_from) : null,
+      revisionId: r.revision_id ? String(r.revision_id) : null,
+      revisionStage: r.revision_stage == null ? null : Number(r.revision_stage),
+      scheduledAt: String(r.scheduled_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+      position: Number(r.position ?? 0),
+      notes: r.notes ? String(r.notes) : null,
+    };
+  }
+
+  async listAssignmentsByDate(dateKey: string): Promise<DailyAssignment[]> {
+    const { results } = await this.db.prepare('SELECT * FROM daily_assignments WHERE date_key = ? ORDER BY position ASC').bind(dateKey).all();
+    return results.map((r) => this.mapAssignment(r));
+  }
+
+  async listAssignmentsInRange(startDate: string, endDate: string): Promise<DailyAssignment[]> {
+    const { results } = await this.db.prepare('SELECT * FROM daily_assignments WHERE date_key >= ? AND date_key <= ? ORDER BY date_key ASC, position ASC').bind(startDate, endDate).all();
+    return results.map((r) => this.mapAssignment(r));
+  }
+
+  async listPendingAssignmentsBefore(dateKey: string): Promise<DailyAssignment[]> {
+    const { results } = await this.db.prepare("SELECT * FROM daily_assignments WHERE date_key < ? AND status = 'pending' ORDER BY date_key ASC, position ASC").bind(dateKey).all();
+    return results.map((r) => this.mapAssignment(r));
+  }
+
+  async listAllCompletedAssignmentDates(): Promise<string[]> {
+    const { results } = await this.db.prepare("SELECT DISTINCT date_key FROM daily_assignments WHERE status = 'solved'").all();
+    return results.map((r) => String(r.date_key));
+  }
+
+  async getAssignment(id: string): Promise<DailyAssignment | null> {
+    const r = await this.db.prepare('SELECT * FROM daily_assignments WHERE id = ?').bind(id).first();
+    return r ? this.mapAssignment(r) : null;
+  }
+
+  async upsertAssignment(a: DailyAssignment): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO daily_assignments (id, date_key, slug, source, status, carry_over_from, revision_id, revision_stage, scheduled_at, completed_at, position, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET date_key = excluded.date_key, slug = excluded.slug, source = excluded.source, status = excluded.status, carry_over_from = excluded.carry_over_from, revision_id = excluded.revision_id, revision_stage = excluded.revision_stage, scheduled_at = excluded.scheduled_at, completed_at = excluded.completed_at, position = excluded.position, notes = excluded.notes`
+      )
+      .bind(a.id, a.dateKey, a.slug, a.source, a.status, a.carryOverFrom, a.revisionId, a.revisionStage, a.scheduledAt, a.completedAt, a.position, a.notes)
+      .run();
+  }
+
+  async deleteAssignment(id: string): Promise<void> {
+    await this.db.prepare('DELETE FROM daily_assignments WHERE id = ?').bind(id).run();
+  }
+
+  private mapRevision(r: Record<string, unknown>): RevisionItem {
+    return {
+      id: String(r.id),
+      slug: String(r.slug),
+      stage: Number(r.stage ?? 1),
+      dueDate: String(r.due_date),
+      scheduledAt: String(r.scheduled_at),
+      reason: String(r.reason) as RevisionReason,
+      status: String(r.status) as RevisionStatus,
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+    };
+  }
+
+  async listRevisions(): Promise<RevisionItem[]> {
+    const { results } = await this.db.prepare('SELECT * FROM revision_queue ORDER BY due_date ASC').all();
+    return results.map((r) => this.mapRevision(r));
+  }
+
+  async listDueRevisions(dateKey: string): Promise<RevisionItem[]> {
+    const { results } = await this.db.prepare("SELECT * FROM revision_queue WHERE status = 'pending' AND due_date <= ? ORDER BY due_date ASC, stage ASC").bind(dateKey).all();
+    return results.map((r) => this.mapRevision(r));
+  }
+
+  async getRevision(id: string): Promise<RevisionItem | null> {
+    const r = await this.db.prepare('SELECT * FROM revision_queue WHERE id = ?').bind(id).first();
+    return r ? this.mapRevision(r) : null;
+  }
+
+  async upsertRevision(item: RevisionItem): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO revision_queue (id, slug, stage, due_date, scheduled_at, reason, status, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET stage = excluded.stage, due_date = excluded.due_date, scheduled_at = excluded.scheduled_at, reason = excluded.reason, status = excluded.status, completed_at = excluded.completed_at`
+      )
+      .bind(item.id, item.slug, item.stage, item.dueDate, item.scheduledAt, item.reason, item.status, item.completedAt)
+      .run();
+  }
+
+  async listChatMessages(limit = 60): Promise<ChatMessage[]> {
+    const { results } = await this.db.prepare('SELECT * FROM (SELECT * FROM chat_messages ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC').bind(limit).all();
+    return results.map((r) => ({
+      id: String(r.id),
+      role: String(r.role) as ChatMessage['role'],
+      content: String(r.content),
+      toolEvents: parseArr(r.tool_events),
+      changedEntities: parseArr<string>(r.changed_entities),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async appendChatMessage(msg: ChatMessage): Promise<void> {
+    await this.db
+      .prepare('INSERT INTO chat_messages (id, role, content, tool_events, changed_entities, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(msg.id, msg.role, msg.content, JSON.stringify(msg.toolEvents), JSON.stringify(msg.changedEntities), msg.createdAt)
+      .run();
+  }
+
+  async clearChatMessages(): Promise<void> {
+    await this.db.prepare('DELETE FROM chat_messages').run();
+  }
+
+  async listPushSubscriptions(): Promise<PushSubscriptionRecord[]> {
+    const { results } = await this.db.prepare('SELECT * FROM push_subscriptions').all();
+    return results.map((r) => ({
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      deviceLabel: r.device_label ? String(r.device_label) : null,
+      createdAt: String(r.created_at),
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+    }));
+  }
+
+  async upsertPushSubscription(sub: PushSubscriptionRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (endpoint, p256dh, auth, device_label, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, last_used_at = excluded.last_used_at`
+      )
+      .bind(sub.endpoint, sub.p256dh, sub.auth, sub.deviceLabel, sub.createdAt, sub.lastUsedAt)
+      .run();
+  }
+
+  async deletePushSubscription(endpoint: string): Promise<void> {
+    await this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').bind(endpoint).run();
+  }
+
+  async getSettings(): Promise<CoachSettings> {
+    const { results } = await this.db.prepare('SELECT key, value FROM settings').all();
+    const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+    for (const r of results) {
+      try {
+        merged[String(r.key)] = JSON.parse(String(r.value));
+      } catch {
+        // keep default
+      }
+    }
+    return merged as unknown as CoachSettings;
+  }
+
+  async updateSettings(patch: Partial<CoachSettings>): Promise<CoachSettings> {
+    const now = new Date().toISOString();
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      await this.db
+        .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+        .bind(k, JSON.stringify(v), now)
+        .run();
+    }
+    return this.getSettings();
+  }
+
+  async insertSyncLog(e: SyncLogEntry): Promise<void> {
+    await this.db
+      .prepare('INSERT INTO sync_log (id, mode, status, started_at, finished_at, fetched_count, solved_count, cursor_skip, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(e.id, e.mode, e.status, e.startedAt, e.finishedAt, e.fetchedCount, e.solvedCount, e.cursorSkip, e.errorMessage)
+      .run();
+  }
+
+  async updateSyncLog(e: SyncLogEntry): Promise<void> {
+    await this.db
+      .prepare('UPDATE sync_log SET status = ?, finished_at = ?, fetched_count = ?, solved_count = ?, cursor_skip = ?, error_message = ? WHERE id = ?')
+      .bind(e.status, e.finishedAt, e.fetchedCount, e.solvedCount, e.cursorSkip, e.errorMessage, e.id)
+      .run();
+  }
+
+  async listSyncLogs(limit = 15): Promise<SyncLogEntry[]> {
+    const { results } = await this.db.prepare('SELECT * FROM sync_log ORDER BY started_at DESC LIMIT ?').bind(limit).all();
+    return results.map((r) => ({
+      id: String(r.id),
+      mode: String(r.mode) as SyncLogEntry['mode'],
+      status: String(r.status) as SyncLogEntry['status'],
+      startedAt: String(r.started_at),
+      finishedAt: r.finished_at ? String(r.finished_at) : null,
+      fetchedCount: Number(r.fetched_count ?? 0),
+      solvedCount: Number(r.solved_count ?? 0),
+      cursorSkip: Number(r.cursor_skip ?? 0),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+    }));
+  }
+
+  async hasNotificationBeenSent(key: string): Promise<boolean> {
+    const r = await this.db.prepare('SELECT dedupe_key FROM notification_log WHERE dedupe_key = ?').bind(key).first();
+    return Boolean(r);
+  }
+
+  async recordNotificationSent(key: string, kind: string, count: number): Promise<void> {
+    await this.db
+      .prepare('INSERT OR REPLACE INTO notification_log (dedupe_key, kind, sent_at, recipient_count) VALUES (?, ?, ?, ?)')
+      .bind(key, kind, new Date().toISOString(), count)
+      .run();
+  }
+
+  async getAuthConfig(): Promise<{ passphraseHash: string; salt: string; updatedAt: string } | null> {
+    const r = await this.db.prepare('SELECT passphrase_hash, salt, updated_at FROM auth_config WHERE id = 1').first();
+    if (!r) return null;
+    return { passphraseHash: String(r.passphrase_hash), salt: String(r.salt), updatedAt: String(r.updated_at) };
+  }
+
+  async setAuthConfig(hash: string, salt: string): Promise<void> {
+    await this.db
+      .prepare('INSERT INTO auth_config (id, passphrase_hash, salt, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passphrase_hash = excluded.passphrase_hash, salt = excluded.salt, updated_at = excluded.updated_at')
+      .bind(hash, salt, new Date().toISOString())
+      .run();
+  }
+
+  async createSession(tokenHash: string, expiresAt: string): Promise<void> {
+    await this.db.prepare('INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)').bind(tokenHash, new Date().toISOString(), expiresAt).run();
+  }
+
+  async hasValidSession(tokenHash: string, nowIso: string): Promise<boolean> {
+    const r = await this.db.prepare('SELECT token_hash FROM sessions WHERE token_hash = ? AND expires_at > ?').bind(tokenHash, nowIso).first();
+    return Boolean(r);
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    await this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+  }
+}

@@ -1,0 +1,199 @@
+export type Difficulty = 'Easy' | 'Medium' | 'Hard';
+
+export type AssignmentSource = 'new' | 'revision' | 'carry_over';
+export type AssignmentStatus = 'pending' | 'solved' | 'skipped';
+export type SolvedStatus = 'unsolved' | 'attempted' | 'solved';
+export type RevisionReason = 'marked_hard' | 'failed_before_solve';
+export type RevisionStatus = 'pending' | 'assigned' | 'completed' | 'cancelled';
+
+export interface Problem {
+  slug: string;
+  frontendId: number | null;
+  title: string;
+  difficulty: Difficulty;
+  topicTags: string[];
+  paidOnly: boolean;
+  curatedTopic: string | null;
+  curatedPattern: string | null;
+  curatedOrder: number | null;
+  validatedAt: string | null;
+}
+
+export interface SolvedRecord {
+  slug: string;
+  status: SolvedStatus;
+  firstAcceptedAt: string | null;
+  lastAcceptedAt: string | null;
+  failedAttempts: number;
+  lastFailedAt: string | null;
+  updatedAt: string;
+}
+
+export interface SubmissionRecord {
+  id: string;
+  slug: string;
+  statusDisplay: string;
+  submittedAt: string;
+  lang: string | null;
+  isAccepted: boolean;
+}
+
+export interface TopicDefinition {
+  topicSlug: string;
+  name: string;
+  sortOrder: number;
+  patterns: string[];
+}
+
+export interface WeeklyPlan {
+  weekStart: string;
+  topicSlug: string;
+  topicName?: string;
+  status: 'active' | 'completed';
+  summaryText: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailyAssignment {
+  id: string;
+  dateKey: string;
+  slug: string;
+  source: AssignmentSource;
+  status: AssignmentStatus;
+  carryOverFrom: string | null;
+  revisionId: string | null;
+  revisionStage: number | null;
+  scheduledAt: string;
+  completedAt: string | null;
+  position: number;
+  notes: string | null;
+  problem?: Problem;
+  solvedRecord?: SolvedRecord | null;
+}
+
+export interface RevisionItem {
+  id: string;
+  slug: string;
+  stage: number; // 1 => 3d, 2 => 7d, 3 => 21d
+  dueDate: string;
+  scheduledAt: string;
+  reason: RevisionReason;
+  status: RevisionStatus;
+  completedAt: string | null;
+  problem?: Problem;
+}
+
+export interface ToolEvent {
+  name: ToolName;
+  args: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  toolEvents: ToolEvent[];
+  changedEntities: string[];
+  createdAt: string;
+}
+
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  deviceLabel: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface SyncLogEntry {
+  id: string;
+  mode: 'full_import' | 'incremental' | 'manual';
+  status: 'running' | 'ok' | 'auth_error' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  fetchedCount: number;
+  solvedCount: number;
+  cursorSkip: number;
+  errorMessage: string | null;
+}
+
+export interface CoachSettings {
+  topicOrder: string[];
+  dailyTarget: 2 | 3;
+  morningReminderTime: string; // HH:MM IST
+  eveningReminderTime: string; // HH:MM IST
+  sundaySummaryTime: string; // HH:MM IST
+  timezone: 'Asia/Kolkata';
+  importCursorSkip: number;
+  importCompleted: boolean;
+  authWarning: string | null;
+  lastCookieWarningNotifiedAt: string | null;
+  lastSuccessfulSyncAt: string | null;
+  leetcodeUsername: string | null;
+  profileTotalSolved: number | null;
+}
+
+export interface TopicProgressRow {
+  topicSlug: string;
+  name: string;
+  solvedCount: number;
+  totalCurated: number;
+  attemptedCount: number;
+  pendingRevisionCount: number;
+  patterns: Array<{ name: string; solved: number; total: number }>;
+}
+
+export interface ProgressSummary {
+  weekPlan: WeeklyPlan;
+  weekAssignments: DailyAssignment[];
+  weekStats: {
+    assigned: number;
+    solved: number;
+    skipped: number;
+    pending: number;
+  };
+  totals: {
+    solved: number;
+    attempted: number;
+    easySolved: number;
+    mediumSolved: number;
+    hardSolved: number;
+    easyTotal: number;
+    mediumTotal: number;
+    hardTotal: number;
+    profileTotalSolved: number | null;
+  };
+  streakDays: number;
+  longestStreakDays: number;
+  topics: TopicProgressRow[];
+  weakAreas: Array<{ topicName: string; reason: string; count: number }>;
+  revisionsDue: RevisionItem[];
+}
+
+export type ToolName =
+  | 'get_today'
+  | 'get_week_plan'
+  | 'set_week_topic'
+  | 'swap_problem'
+  | 'skip_today'
+  | 'mark_hard'
+  | 'get_progress'
+  | 'sync_now';
+
+export interface SyncResult {
+  ok: boolean;
+  status: 'ok' | 'auth_error' | 'not_configured' | 'error';
+  mode: 'full_import' | 'incremental' | 'manual';
+  fetchedCount: number;
+  solvedCount: number;
+  newlyMarkedSolved: string[];
+  failedAttemptSlugs: string[];
+  hasMore: boolean;
+  cursorSkip: number;
+  message: string;
+  username?: string | null;
+}
