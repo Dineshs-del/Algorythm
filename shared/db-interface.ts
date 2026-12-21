@@ -20,13 +20,19 @@ export interface CoachStore {
   listTopics(): Promise<TopicDefinition[]>;
   listProblems(): Promise<Problem[]>;
   getProblem(slug: string): Promise<Problem | null>;
+  getProblemsBySlugs(slugs: string[]): Promise<Problem[]>;
   upsertProblem(problem: Problem): Promise<void>;
+  upsertProblemsBulk(problems: Problem[]): Promise<void>;
 
   // Solved & submissions
   listSolvedRecords(): Promise<SolvedRecord[]>;
   getSolvedRecord(slug: string): Promise<SolvedRecord | null>;
+  getSolvedRecordsBySlugs(slugs: string[]): Promise<SolvedRecord[]>;
   upsertSolvedRecord(record: SolvedRecord): Promise<void>;
+  upsertSolvedRecordsBulk(records: SolvedRecord[]): Promise<void>;
+  getExistingSubmissionIds(ids: string[]): Promise<Set<string>>;
   insertSubmission(sub: SubmissionRecord): Promise<boolean>; // returns true if newly inserted
+  insertSubmissionsBulk(subs: SubmissionRecord[]): Promise<void>;
   listRecentSubmissions(slug?: string, limit?: number): Promise<SubmissionRecord[]>;
 
   // Weekly Plans
@@ -41,6 +47,7 @@ export interface CoachStore {
   listAllCompletedAssignmentDates(): Promise<string[]>;
   getAssignment(id: string): Promise<DailyAssignment | null>;
   upsertAssignment(item: DailyAssignment): Promise<void>;
+  upsertAssignmentsBulk(items: DailyAssignment[]): Promise<void>;
   deleteAssignment(id: string): Promise<void>;
 
   // Revisions
@@ -48,6 +55,7 @@ export interface CoachStore {
   listDueRevisions(dateKey: string): Promise<RevisionItem[]>;
   getRevision(id: string): Promise<RevisionItem | null>;
   upsertRevision(item: RevisionItem): Promise<void>;
+  upsertRevisionsBulk(items: RevisionItem[]): Promise<void>;
 
   // Chat
   listChatMessages(limit?: number): Promise<ChatMessage[]>;

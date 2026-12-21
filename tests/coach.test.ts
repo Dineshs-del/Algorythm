@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   consumeInteractionStream,
@@ -6,6 +9,10 @@ import {
   type StreamEventLike,
 } from '../shared/agent-runner.ts';
 import { executeCoachTool } from '../shared/agent-tools.ts';
+import {
+  runFullImportBatchCore,
+  runIncrementalSyncCore,
+} from '../shared/leetcode-core.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -29,6 +36,8 @@ import {
 import { hashPassphrase, safeCompareHex } from '../server/auth.ts';
 import { createMcpHandler } from '../server/mcp.ts';
 import { SqliteCoachStore } from '../server/sqlite-store.ts';
+import { D1CoachStore, type D1Database } from '../worker/d1-store.ts';
+import worker from '../worker/index.ts';
 
 async function makeTestStore(): Promise<SqliteCoachStore> {
   const store = new SqliteCoachStore(':memory:');
@@ -428,3 +437,366 @@ test('MCP handler accepts secret URL path token and rejects wrong secret', async
     store.close();
   }
 });
+
+// ---- Fake D1 backed by node:sqlite that counts queries (batch() = 1 query) ----
+
+interface CountingD1 extends D1Database {
+  getQueryCount(): number;
+  resetQueryCount(): void;
+  close(): void;
+}
+
+function createCountingD1(): CountingD1 {
+  const sqlite = new DatabaseSync(':memory:');
+  const schema = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0001_init.sql'), 'utf-8');
+  sqlite.exec(schema);
+  let queryCount = 0;
+
+  const makeStmt = (sql: string, params: SQLInputValue[] = []) => {
+    const assertParamLimit = () => {
+      assert.ok(
+        params.length <= 100,
+        `D1 allows at most 100 bound parameters per query (got ${params.length}): ${sql.slice(0, 80)}`
+      );
+    };
+    const execRunSync = () => {
+      assertParamLimit();
+      const res = sqlite.prepare(sql).run(...params);
+      return { success: true, meta: { changes: Number(res.changes) } };
+    };
+    const stmt = {
+      _execRunSync: execRunSync,
+      bind(...values: unknown[]) {
+        return makeStmt(sql, values as SQLInputValue[]);
+      },
+      async all<T = Record<string, unknown>>() {
+        queryCount++;
+        assertParamLimit();
+        const rows = sqlite.prepare(sql).all(...params) as T[];
+        return { results: rows };
+      },
+      async first<T = Record<string, unknown>>() {
+        queryCount++;
+        assertParamLimit();
+        const row = sqlite.prepare(sql).get(...params) as T | undefined;
+        return row ?? null;
+      },
+      async run() {
+        queryCount++;
+        return execRunSync();
+      },
+    };
+    return stmt;
+  };
+
+  return {
+    prepare(query: string) {
+      return makeStmt(query);
+    },
+    async batch(statements) {
+      queryCount++;
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        const out = statements.map((s) =>
+          (s as unknown as { _execRunSync: () => unknown })._execRunSync()
+        );
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    getQueryCount: () => queryCount,
+    resetQueryCount: () => {
+      queryCount = 0;
+    },
+    close: () => sqlite.close(),
+  };
+}
+
+function makeLeetCodeFetchMock(opts: {
+  submissions?: Array<{
+    id: string;
+    title: string;
+    titleSlug: string;
+    timestamp: string;
+    statusDisplay: string;
+    lang: string;
+  }>;
+  questions?: Array<{
+    frontendQuestionId: string;
+    title: string;
+    titleSlug: string;
+    difficulty: 'Easy' | 'Medium' | 'Hard';
+    paidOnly: boolean;
+    status: string;
+    topicTags: Array<{ slug: string; name: string }>;
+  }>;
+  totalQuestions?: number;
+}) {
+  return async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+    const q = body.query ?? '';
+    let data: unknown;
+    if (q.includes('userStatus')) {
+      data = { userStatus: { isSignedIn: true, username: 'test-coder' } };
+    } else if (q.includes('userProblemsSolved')) {
+      data = { matchedUser: { submitStatsGlobal: { acSubmissionNum: [{ difficulty: 'All', count: 120 }] } } };
+    } else if (q.includes('submissionList')) {
+      data = { submissionList: { hasNext: false, submissions: opts.submissions ?? [] } };
+    } else if (q.includes('questionList')) {
+      data = {
+        problemsetQuestionList: {
+          total: opts.totalQuestions ?? (opts.questions?.length ?? 0),
+          questions: opts.questions ?? [],
+        },
+      };
+    } else {
+      throw new Error(`Unexpected GraphQL query in mock: ${q}`);
+    }
+    return new Response(JSON.stringify({ data }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+}
+
+test('D1 free-plan query budgets and sync invariants', async () => {
+  const realFetch = globalThis.fetch;
+  const db = createCountingD1();
+  const store = new D1CoachStore(db);
+  await store.ensureSeeded();
+
+  try {
+    // Prepare 40 new accepted submissions on 40 different problems (including 1 curated problem)
+    const baseTs = Math.floor(Date.parse('2026-12-20T10:00:00.000Z') / 1000);
+    const fortyAccepted = Array.from({ length: 40 }, (_, i) => ({
+      id: `sub_ac_${i + 1}`,
+      title: i === 0 ? 'Valid Anagram' : `Mock Problem ${i + 1}`,
+      titleSlug: i === 0 ? 'valid-anagram' : `mock-problem-${i + 1}`,
+      timestamp: String(baseTs + i * 10),
+      statusDisplay: 'Accepted',
+      lang: 'typescript',
+    }));
+
+    // 1. Sync with 40 new accepted submissions on 40 different problems
+    globalThis.fetch = makeLeetCodeFetchMock({ submissions: fortyAccepted }) as typeof fetch;
+    db.resetQueryCount();
+    const res1 = await runIncrementalSyncCore(store, { session: 'fake-session' }, 'incremental');
+    const qSync40 = db.getQueryCount();
+    console.log(`[D1 query count] 40 new accepted submissions: ${qSync40}`);
+    assert.equal(res1.ok, true);
+    assert.equal(res1.solvedCount, 40);
+    assert.ok(qSync40 <= 45, `Expected <= 45 queries, got ${qSync40}`);
+
+    // Curated fields must never be overwritten with null
+    const anagramAfter = await store.getProblem('valid-anagram');
+    assert.ok(anagramAfter?.curatedTopic);
+    assert.ok(anagramAfter?.curatedPattern);
+    assert.ok(anagramAfter?.curatedOrder != null);
+
+    // 2. Same sync run again (idempotent, no unchanged writes)
+    db.resetQueryCount();
+    const res2 = await runIncrementalSyncCore(store, { session: 'fake-session' }, 'incremental');
+    const qResync40 = db.getQueryCount();
+    console.log(`[D1 query count] Re-sync same 40 submissions: ${qResync40}`);
+    assert.equal(res2.ok, true);
+    assert.ok(qResync40 <= 45, `Expected <= 45 queries, got ${qResync40}`);
+    const ac1 = await store.getSolvedRecord('mock-problem-2');
+    assert.equal(ac1?.status, 'solved');
+    assert.equal(ac1?.failedAttempts, 0);
+    assert.equal((await store.listRevisions()).length, 0);
+
+    // 3. Sync with fail-then-accept pairs (sent newest-first to verify oldest->newest sort)
+    const pairSubs = [
+      // Later failed attempt on an already-solved problem -> must stay solved & keep firstAcceptedAt
+      {
+        id: 'sub_late_fail_solved',
+        title: 'Valid Anagram',
+        titleSlug: 'valid-anagram',
+        timestamp: String(baseTs + 9000),
+        statusDisplay: 'Wrong Answer',
+        lang: 'typescript',
+      },
+    ];
+    for (let i = 0; i < 10; i++) {
+      const slug = `pair-problem-${i + 1}`;
+      // Push accept BEFORE fail in input array to test sorting oldest-to-newest
+      pairSubs.push({
+        id: `sub_pair_ac_${i + 1}`,
+        title: `Pair Problem ${i + 1}`,
+        titleSlug: slug,
+        timestamp: String(baseTs + 1000 + i * 20 + 10),
+        statusDisplay: 'Accepted',
+        lang: 'typescript',
+      });
+      pairSubs.push({
+        id: `sub_pair_wa_${i + 1}`,
+        title: `Pair Problem ${i + 1}`,
+        titleSlug: slug,
+        timestamp: String(baseTs + 1000 + i * 20),
+        statusDisplay: 'Wrong Answer',
+        lang: 'typescript',
+      });
+    }
+    globalThis.fetch = makeLeetCodeFetchMock({ submissions: pairSubs }) as typeof fetch;
+    db.resetQueryCount();
+    const resPairs = await runIncrementalSyncCore(store, { session: 'fake-session' }, 'incremental');
+    const qPairs = db.getQueryCount();
+    console.log(`[D1 query count] Fail-then-accept pairs (21 subs): ${qPairs}`);
+    assert.equal(resPairs.ok, true);
+    assert.ok(qPairs <= 45, `Expected <= 45 queries, got ${qPairs}`);
+
+    // Solved problem never reverts to attempted; firstAcceptedAt preserved
+    const anagramCheck = await store.getSolvedRecord('valid-anagram');
+    assert.equal(anagramCheck?.status, 'solved');
+    assert.equal(anagramCheck?.firstAcceptedAt, new Date(baseTs * 1000).toISOString());
+    assert.equal(anagramCheck?.failedAttempts, 1);
+
+    // Exactly 1 revision per fail-then-accept pair
+    const revsAfterPairs = await store.listRevisions();
+    assert.equal(revsAfterPairs.length, 10);
+    for (let i = 0; i < 10; i++) {
+      const slug = `pair-problem-${i + 1}`;
+      const rec = await store.getSolvedRecord(slug);
+      assert.equal(rec?.status, 'solved');
+      assert.equal(rec?.failedAttempts, 1);
+      assert.equal(revsAfterPairs.filter((r) => r.slug === slug).length, 1);
+    }
+
+    // Re-sync fail-then-accept pairs: never increments failedAttempts or creates another revision
+    db.resetQueryCount();
+    await runIncrementalSyncCore(store, { session: 'fake-session' }, 'incremental');
+    assert.ok(db.getQueryCount() <= 45);
+    assert.equal((await store.listRevisions()).length, 10);
+    assert.equal((await store.getSolvedRecord('pair-problem-1'))?.failedAttempts, 1);
+
+    // 4. Full-import batch of 50 (includes valid-anagram to verify curated fields & firstAcceptedAt preserved)
+    const fiftyQuestions = Array.from({ length: 50 }, (_, i) => ({
+      frontendQuestionId: String(1000 + i),
+      title: i === 0 ? 'Valid Anagram' : `Imported Problem ${i + 1}`,
+      titleSlug: i === 0 ? 'valid-anagram' : `imported-problem-${i + 1}`,
+      difficulty: (i % 3 === 0 ? 'Easy' : i % 3 === 1 ? 'Medium' : 'Hard') as 'Easy' | 'Medium' | 'Hard',
+      paidOnly: false,
+      status: 'AC',
+      topicTags: [{ slug: 'string', name: 'String' }],
+    }));
+    globalThis.fetch = makeLeetCodeFetchMock({ questions: fiftyQuestions, totalQuestions: 100 }) as typeof fetch;
+    db.resetQueryCount();
+    const resImport = await runFullImportBatchCore(store, { session: 'fake-session' }, { batchSize: 50, resetCursor: true });
+    const qImport50 = db.getQueryCount();
+    console.log(`[D1 query count] Full-import batch of 50: ${qImport50}`);
+    assert.equal(resImport.ok, true);
+    assert.equal(resImport.fetchedCount, 50);
+    assert.equal(resImport.solvedCount, 50);
+    assert.ok(qImport50 <= 45, `Expected <= 45 queries, got ${qImport50}`);
+
+    const anagramImported = await store.getProblem('valid-anagram');
+    assert.ok(anagramImported?.curatedTopic);
+    assert.ok(anagramImported?.curatedPattern);
+    assert.ok(anagramImported?.curatedOrder != null);
+    const anagramSolvedImported = await store.getSolvedRecord('valid-anagram');
+    assert.equal(anagramSolvedImported?.firstAcceptedAt, new Date(baseTs * 1000).toISOString());
+
+    // 5. Revision counts as done ONLY with an accepted submission AFTER it was scheduled
+    const revSlug = 'pair-problem-1';
+    const rev = revsAfterPairs.find((r) => r.slug === revSlug)!;
+    const nowMs = Date.now();
+    const revDate = getIstDateKey(new Date(nowMs));
+    const scheduledIso = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
+    const beforeAcCheckIso = new Date(nowMs - 1 * 60 * 60 * 1000).toISOString();
+    const newAcTs = Math.floor((nowMs - 30 * 60 * 1000) / 1000);
+    await store.upsertAssignment({
+      id: 'asgn_rev_check',
+      dateKey: revDate,
+      slug: revSlug,
+      source: 'revision',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: rev.id,
+      revisionStage: 1,
+      scheduledAt: scheduledIso,
+      completedAt: null,
+      position: 0,
+      notes: null,
+    });
+    const beforeNewRevAc = await reconcileSolvedAssignments(store, beforeAcCheckIso);
+    assert.ok(!beforeNewRevAc.includes(revSlug), 'Old AC must not complete revision');
+
+    // Sync a new AC after scheduledAt
+    globalThis.fetch = makeLeetCodeFetchMock({
+      submissions: [
+        {
+          id: 'sub_rev_done',
+          title: 'Pair Problem 1',
+          titleSlug: revSlug,
+          timestamp: String(newAcTs),
+          statusDisplay: 'Accepted',
+          lang: 'typescript',
+        },
+      ],
+    }) as typeof fetch;
+    await runIncrementalSyncCore(store, { session: 'fake-session' }, 'incremental');
+    assert.equal((await store.getAssignment('asgn_rev_check'))?.status, 'solved');
+    assert.equal((await store.getRevision(rev.id))?.status, 'completed');
+
+    // 6. Chunking check: > 100 slugs in bulk reads must never exceed 100 bound params per statement
+    const manySlugs = Array.from({ length: 135 }, (_, i) => `imported-problem-${i + 1}`);
+    const fetchedMany = await store.getProblemsBySlugs(manySlugs);
+    assert.equal(fetchedMany.length, 49);
+
+    // 7. Whole scheduled() handler during a reminder window (with 40 new submissions)
+    const nowIstTime = getIstTimeString(new Date());
+    await store.updateSettings({ morningReminderTime: nowIstTime });
+    const cronSubs = Array.from({ length: 40 }, (_, i) => ({
+      id: `sub_cron_${i + 1}`,
+      title: `Cron Problem ${i + 1}`,
+      titleSlug: `cron-problem-${i + 1}`,
+      timestamp: String(baseTs + 5000 + i),
+      statusDisplay: 'Accepted',
+      lang: 'typescript',
+    }));
+    globalThis.fetch = makeLeetCodeFetchMock({ submissions: cronSubs }) as typeof fetch;
+    db.resetQueryCount();
+    await worker.scheduled({}, {
+      DB: db,
+      ASSETS: { fetch: async () => new Response('ok') },
+      LEETCODE_SESSION: 'fake-session',
+    });
+    const qScheduled = db.getQueryCount();
+    console.log(`[D1 query count] Whole scheduled() in morning reminder window (40 new subs): ${qScheduled}`);
+    assert.ok(qScheduled <= 45, `Expected <= 45 queries, got ${qScheduled}`);
+
+    // 8. Chat turn calling sync_now stays under 45 queries
+    db.resetQueryCount();
+    let turnIdx = 0;
+    await runCoachAgentTurn({
+      store,
+      runSync: () => runIncrementalSyncCore(store, { session: 'fake-session' }, 'manual'),
+      userMessage: 'sync now',
+      createStream: async () => {
+        if (turnIdx++ === 0) {
+          return fakeStream([
+            { event_type: 'step.start', index: 0, step: { type: 'function_call', id: 'c_sync', name: 'sync_now' } },
+            { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '{}' } },
+            { event_type: 'step.stop', index: 0 },
+          ]);
+        }
+        return fakeStream([
+          { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+          { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Synced!' } },
+          { event_type: 'step.stop', index: 0 },
+        ]);
+      },
+      callbacks: {},
+    });
+    const qChatSync = db.getQueryCount();
+    console.log(`[D1 query count] Chat turn calling sync_now (40 subs re-sync): ${qChatSync}`);
+    assert.ok(qChatSync <= 45, `Expected <= 45 queries, got ${qChatSync}`);
+  } finally {
+    globalThis.fetch = realFetch;
+    db.close();
+  }
+});
+

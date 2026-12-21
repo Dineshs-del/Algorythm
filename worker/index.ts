@@ -665,15 +665,26 @@ export default {
     const settings = await store.getSettings();
 
     // 1. Every 30-min cron: incremental read-only LeetCode sync
+    let didSync = false;
     if (env.LEETCODE_SESSION?.trim()) {
       await runSync(store, env, 'incremental');
+      didSync = true;
     }
 
-    await ensureWeeklyPlan(store, todayKey);
-    const today = await ensureDailyPlan(store, todayKey, now.toISOString());
+    const needMorning = isWithinReminderWindow(now, settings.morningReminderTime, 30);
+    const needEvening = isWithinReminderWindow(now, settings.eveningReminderTime, 30);
+    const needSunday = isWithinReminderWindow(now, settings.sundaySummaryTime, 30, 0);
+
+    const topics = await store.listTopics();
+    const weekPlan = await ensureWeeklyPlan(store, todayKey, { settings, topics });
+    const today = await ensureDailyPlan(store, todayKey, now.toISOString(), {
+      skipReconcile: didSync,
+      settings,
+      weekPlan,
+    });
 
     // 2. Morning reminder
-    if (isWithinReminderWindow(now, settings.morningReminderTime, 30)) {
+    if (needMorning) {
       const key = buildReminderDedupeKey('morning', todayKey);
       if (!(await store.hasNotificationBeenSent(key))) {
         const pending = today.filter((a) => a.status === 'pending');
@@ -689,7 +700,7 @@ export default {
     }
 
     // 3. Evening reminder: only if unsolved (sync already ran above)
-    if (isWithinReminderWindow(now, settings.eveningReminderTime, 30)) {
+    if (needEvening) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!(await store.hasNotificationBeenSent(key))) {
         const pending = today.filter((a) => a.status === 'pending');
@@ -709,10 +720,14 @@ export default {
     }
 
     // 4. Sunday summary & next week plan
-    if (isWithinReminderWindow(now, settings.sundaySummaryTime, 30, 0)) {
+    if (needSunday) {
       const key = buildReminderDedupeKey('sunday_summary', todayKey);
       if (!(await store.hasNotificationBeenSent(key))) {
-        const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey);
+        const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey, {
+          settings,
+          topics,
+          weekPlan,
+        });
         const res = await sendWebPushViaFetch(store, getPushEnv(env), {
           title: `Week wrapped · Next: ${nextPlan.topicName}`,
           body: summary,

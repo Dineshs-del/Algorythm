@@ -104,6 +104,21 @@ function rowToRevision(row: Record<string, unknown>): RevisionItem {
   };
 }
 
+const SQLITE_MAX_IN_PARAMS = 90;
+
+function chunkArray<T>(items: T[], size = SQLITE_MAX_IN_PARAMS): T[][] {
+  if (items.length === 0) return [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function uniqueStrings(items: string[]): string[] {
+  return Array.from(new Set(items.filter(Boolean)));
+}
+
 export class SqliteCoachStore implements CoachStore {
   private db: DatabaseSync;
 
@@ -116,6 +131,17 @@ export class SqliteCoachStore implements CoachStore {
     const migrationPath = path.resolve(process.cwd(), 'migrations', '0001_init.sql');
     const sql = fs.readFileSync(migrationPath, 'utf-8');
     this.db.exec(sql);
+  }
+
+  private runInTransaction(fn: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      fn();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   close(): void {
@@ -199,36 +225,73 @@ export class SqliteCoachStore implements CoachStore {
     return row ? rowToProblem(row) : null;
   }
 
+  async getProblemsBySlugs(slugs: string[]): Promise<Problem[]> {
+    const unique = uniqueStrings(slugs);
+    if (unique.length === 0) return [];
+    const out: Problem[] = [];
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM problems WHERE slug IN (${placeholders})`)
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of rows) out.push(rowToProblem(row));
+    }
+    return out;
+  }
+
+  private getUpsertProblemStmt() {
+    return this.db.prepare(
+      `INSERT INTO problems (
+         slug, frontend_id, title, difficulty, topic_tags, paid_only,
+         curated_topic, curated_pattern, curated_order, validated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET
+         frontend_id = COALESCE(excluded.frontend_id, problems.frontend_id),
+         title = excluded.title,
+         difficulty = excluded.difficulty,
+         topic_tags = excluded.topic_tags,
+         paid_only = excluded.paid_only,
+         curated_topic = COALESCE(problems.curated_topic, excluded.curated_topic),
+         curated_pattern = COALESCE(problems.curated_pattern, excluded.curated_pattern),
+         curated_order = COALESCE(problems.curated_order, excluded.curated_order),
+         validated_at = COALESCE(excluded.validated_at, problems.validated_at)`
+    );
+  }
+
   async upsertProblem(p: Problem): Promise<void> {
-    this.db
-      .prepare(
-        `INSERT INTO problems (
-           slug, frontend_id, title, difficulty, topic_tags, paid_only,
-           curated_topic, curated_pattern, curated_order, validated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(slug) DO UPDATE SET
-           frontend_id = COALESCE(excluded.frontend_id, problems.frontend_id),
-           title = excluded.title,
-           difficulty = excluded.difficulty,
-           topic_tags = excluded.topic_tags,
-           paid_only = excluded.paid_only,
-           curated_topic = COALESCE(problems.curated_topic, excluded.curated_topic),
-           curated_pattern = COALESCE(problems.curated_pattern, excluded.curated_pattern),
-           curated_order = COALESCE(problems.curated_order, excluded.curated_order),
-           validated_at = COALESCE(excluded.validated_at, problems.validated_at)`
-      )
-      .run(
-        p.slug,
-        p.frontendId,
-        p.title,
-        p.difficulty,
-        JSON.stringify(p.topicTags),
-        p.paidOnly ? 1 : 0,
-        p.curatedTopic,
-        p.curatedPattern,
-        p.curatedOrder,
-        p.validatedAt
-      );
+    this.getUpsertProblemStmt().run(
+      p.slug,
+      p.frontendId,
+      p.title,
+      p.difficulty,
+      JSON.stringify(p.topicTags),
+      p.paidOnly ? 1 : 0,
+      p.curatedTopic,
+      p.curatedPattern,
+      p.curatedOrder,
+      p.validatedAt
+    );
+  }
+
+  async upsertProblemsBulk(problems: Problem[]): Promise<void> {
+    if (problems.length === 0) return;
+    const stmt = this.getUpsertProblemStmt();
+    this.runInTransaction(() => {
+      for (const p of problems) {
+        stmt.run(
+          p.slug,
+          p.frontendId,
+          p.title,
+          p.difficulty,
+          JSON.stringify(p.topicTags),
+          p.paidOnly ? 1 : 0,
+          p.curatedTopic,
+          p.curatedPattern,
+          p.curatedOrder,
+          p.validatedAt
+        );
+      }
+    });
   }
 
   async listSolvedRecords(): Promise<SolvedRecord[]> {
@@ -245,35 +308,91 @@ export class SqliteCoachStore implements CoachStore {
     return row ? rowToSolved(row) : null;
   }
 
+  async getSolvedRecordsBySlugs(slugs: string[]): Promise<SolvedRecord[]> {
+    const unique = uniqueStrings(slugs);
+    if (unique.length === 0) return [];
+    const out: SolvedRecord[] = [];
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM solved_records WHERE slug IN (${placeholders})`)
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of rows) out.push(rowToSolved(row));
+    }
+    return out;
+  }
+
+  private getUpsertSolvedStmt() {
+    return this.db.prepare(
+      `INSERT INTO solved_records (
+         slug, status, first_accepted_at, last_accepted_at,
+         failed_attempts, last_failed_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET
+         status = CASE
+           WHEN solved_records.status = 'solved' OR excluded.status = 'solved' THEN 'solved'
+           ELSE excluded.status
+         END,
+         first_accepted_at = COALESCE(solved_records.first_accepted_at, excluded.first_accepted_at),
+         last_accepted_at = CASE
+           WHEN excluded.last_accepted_at IS NULL THEN solved_records.last_accepted_at
+           WHEN solved_records.last_accepted_at IS NULL THEN excluded.last_accepted_at
+           WHEN excluded.last_accepted_at > solved_records.last_accepted_at THEN excluded.last_accepted_at
+           ELSE solved_records.last_accepted_at
+         END,
+         failed_attempts = MAX(solved_records.failed_attempts, excluded.failed_attempts),
+         last_failed_at = CASE
+           WHEN excluded.last_failed_at IS NULL THEN solved_records.last_failed_at
+           WHEN solved_records.last_failed_at IS NULL THEN excluded.last_failed_at
+           WHEN excluded.last_failed_at > solved_records.last_failed_at THEN excluded.last_failed_at
+           ELSE solved_records.last_failed_at
+         END,
+         updated_at = excluded.updated_at`
+    );
+  }
+
   async upsertSolvedRecord(r: SolvedRecord): Promise<void> {
-    this.db
-      .prepare(
-        `INSERT INTO solved_records (
-           slug, status, first_accepted_at, last_accepted_at,
-           failed_attempts, last_failed_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(slug) DO UPDATE SET
-           status = excluded.status,
-           first_accepted_at = COALESCE(solved_records.first_accepted_at, excluded.first_accepted_at),
-           last_accepted_at = CASE
-             WHEN excluded.last_accepted_at IS NULL THEN solved_records.last_accepted_at
-             WHEN solved_records.last_accepted_at IS NULL THEN excluded.last_accepted_at
-             WHEN excluded.last_accepted_at > solved_records.last_accepted_at THEN excluded.last_accepted_at
-             ELSE solved_records.last_accepted_at
-           END,
-           failed_attempts = MAX(solved_records.failed_attempts, excluded.failed_attempts),
-           last_failed_at = COALESCE(excluded.last_failed_at, solved_records.last_failed_at),
-           updated_at = excluded.updated_at`
-      )
-      .run(
-        r.slug,
-        r.status,
-        r.firstAcceptedAt,
-        r.lastAcceptedAt,
-        r.failedAttempts,
-        r.lastFailedAt,
-        r.updatedAt
-      );
+    this.getUpsertSolvedStmt().run(
+      r.slug,
+      r.status,
+      r.firstAcceptedAt,
+      r.lastAcceptedAt,
+      r.failedAttempts,
+      r.lastFailedAt,
+      r.updatedAt
+    );
+  }
+
+  async upsertSolvedRecordsBulk(records: SolvedRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    const stmt = this.getUpsertSolvedStmt();
+    this.runInTransaction(() => {
+      for (const r of records) {
+        stmt.run(
+          r.slug,
+          r.status,
+          r.firstAcceptedAt,
+          r.lastAcceptedAt,
+          r.failedAttempts,
+          r.lastFailedAt,
+          r.updatedAt
+        );
+      }
+    });
+  }
+
+  async getExistingSubmissionIds(ids: string[]): Promise<Set<string>> {
+    const unique = uniqueStrings(ids);
+    const found = new Set<string>();
+    if (unique.length === 0) return found;
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT id FROM submissions WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const r of rows) found.add(String(r.id));
+    }
+    return found;
   }
 
   async insertSubmission(sub: SubmissionRecord): Promise<boolean> {
@@ -284,6 +403,19 @@ export class SqliteCoachStore implements CoachStore {
       )
       .run(sub.id, sub.slug, sub.statusDisplay, sub.submittedAt, sub.lang, sub.isAccepted ? 1 : 0);
     return Number(res.changes) > 0;
+  }
+
+  async insertSubmissionsBulk(subs: SubmissionRecord[]): Promise<void> {
+    if (subs.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO submissions (id, slug, status_display, submitted_at, lang, is_accepted)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    this.runInTransaction(() => {
+      for (const sub of subs) {
+        stmt.run(sub.id, sub.slug, sub.statusDisplay, sub.submittedAt, sub.lang, sub.isAccepted ? 1 : 0);
+      }
+    });
   }
 
   async listRecentSubmissions(slug?: string, limit = 50): Promise<SubmissionRecord[]> {
@@ -398,40 +530,65 @@ export class SqliteCoachStore implements CoachStore {
     return row ? rowToAssignment(row) : null;
   }
 
+  private getUpsertAssignmentStmt() {
+    return this.db.prepare(
+      `INSERT INTO daily_assignments (
+         id, date_key, slug, source, status, carry_over_from,
+         revision_id, revision_stage, scheduled_at, completed_at, position, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         date_key = excluded.date_key,
+         slug = excluded.slug,
+         source = excluded.source,
+         status = excluded.status,
+         carry_over_from = excluded.carry_over_from,
+         revision_id = excluded.revision_id,
+         revision_stage = excluded.revision_stage,
+         scheduled_at = excluded.scheduled_at,
+         completed_at = excluded.completed_at,
+         position = excluded.position,
+         notes = excluded.notes`
+    );
+  }
+
   async upsertAssignment(a: DailyAssignment): Promise<void> {
-    this.db
-      .prepare(
-        `INSERT INTO daily_assignments (
-           id, date_key, slug, source, status, carry_over_from,
-           revision_id, revision_stage, scheduled_at, completed_at, position, notes
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           date_key = excluded.date_key,
-           slug = excluded.slug,
-           source = excluded.source,
-           status = excluded.status,
-           carry_over_from = excluded.carry_over_from,
-           revision_id = excluded.revision_id,
-           revision_stage = excluded.revision_stage,
-           scheduled_at = excluded.scheduled_at,
-           completed_at = excluded.completed_at,
-           position = excluded.position,
-           notes = excluded.notes`
-      )
-      .run(
-        a.id,
-        a.dateKey,
-        a.slug,
-        a.source,
-        a.status,
-        a.carryOverFrom,
-        a.revisionId,
-        a.revisionStage,
-        a.scheduledAt,
-        a.completedAt,
-        a.position,
-        a.notes
-      );
+    this.getUpsertAssignmentStmt().run(
+      a.id,
+      a.dateKey,
+      a.slug,
+      a.source,
+      a.status,
+      a.carryOverFrom,
+      a.revisionId,
+      a.revisionStage,
+      a.scheduledAt,
+      a.completedAt,
+      a.position,
+      a.notes
+    );
+  }
+
+  async upsertAssignmentsBulk(items: DailyAssignment[]): Promise<void> {
+    if (items.length === 0) return;
+    const stmt = this.getUpsertAssignmentStmt();
+    this.runInTransaction(() => {
+      for (const a of items) {
+        stmt.run(
+          a.id,
+          a.dateKey,
+          a.slug,
+          a.source,
+          a.status,
+          a.carryOverFrom,
+          a.revisionId,
+          a.revisionStage,
+          a.scheduledAt,
+          a.completedAt,
+          a.position,
+          a.notes
+        );
+      }
+    });
   }
 
   async deleteAssignment(id: string): Promise<void> {
@@ -461,30 +618,51 @@ export class SqliteCoachStore implements CoachStore {
     return row ? rowToRevision(row) : null;
   }
 
+  private getUpsertRevisionStmt() {
+    return this.db.prepare(
+      `INSERT INTO revision_queue (
+         id, slug, stage, due_date, scheduled_at, reason, status, completed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         stage = excluded.stage,
+         due_date = excluded.due_date,
+         scheduled_at = excluded.scheduled_at,
+         reason = excluded.reason,
+         status = excluded.status,
+         completed_at = excluded.completed_at`
+    );
+  }
+
   async upsertRevision(item: RevisionItem): Promise<void> {
-    this.db
-      .prepare(
-        `INSERT INTO revision_queue (
-           id, slug, stage, due_date, scheduled_at, reason, status, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           stage = excluded.stage,
-           due_date = excluded.due_date,
-           scheduled_at = excluded.scheduled_at,
-           reason = excluded.reason,
-           status = excluded.status,
-           completed_at = excluded.completed_at`
-      )
-      .run(
-        item.id,
-        item.slug,
-        item.stage,
-        item.dueDate,
-        item.scheduledAt,
-        item.reason,
-        item.status,
-        item.completedAt
-      );
+    this.getUpsertRevisionStmt().run(
+      item.id,
+      item.slug,
+      item.stage,
+      item.dueDate,
+      item.scheduledAt,
+      item.reason,
+      item.status,
+      item.completedAt
+    );
+  }
+
+  async upsertRevisionsBulk(items: RevisionItem[]): Promise<void> {
+    if (items.length === 0) return;
+    const stmt = this.getUpsertRevisionStmt();
+    this.runInTransaction(() => {
+      for (const item of items) {
+        stmt.run(
+          item.id,
+          item.slug,
+          item.stage,
+          item.dueDate,
+          item.scheduledAt,
+          item.reason,
+          item.status,
+          item.completedAt
+        );
+      }
+    });
   }
 
   async listChatMessages(limit = 60): Promise<ChatMessage[]> {

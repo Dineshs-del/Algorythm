@@ -1,7 +1,19 @@
 import type { CoachStore } from './db-interface.ts';
-import { reconcileSolvedAssignments, scheduleRevision } from './planner.ts';
+import {
+  buildScheduledRevision,
+  reconcileSolvedAssignments,
+} from './planner.ts';
 import { getIstDateKey } from './timezone.ts';
-import type { Difficulty, SyncLogEntry, SyncResult } from './types.ts';
+import type {
+  CoachSettings,
+  Difficulty,
+  Problem,
+  RevisionItem,
+  SolvedRecord,
+  SubmissionRecord,
+  SyncLogEntry,
+  SyncResult,
+} from './types.ts';
 
 const LEETCODE_GRAPHQL = 'https://leetcode.com/graphql';
 export const DEFAULT_IMPORT_BATCH_SIZE = 50;
@@ -185,10 +197,23 @@ export async function probeLeetCodeCore(rawCreds: LeetCodeCreds) {
   }
 }
 
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export async function runFullImportBatchCore(
   store: CoachStore,
   rawCreds: LeetCodeCreds,
-  options?: { batchSize?: number; resetCursor?: boolean; callbacks?: LeetCodeSyncCallbacks }
+  options?: {
+    batchSize?: number;
+    resetCursor?: boolean;
+    settings?: CoachSettings;
+    callbacks?: LeetCodeSyncCallbacks;
+  }
 ): Promise<SyncResult> {
   const creds = normalizeCreds(rawCreds);
   if (!creds) {
@@ -207,7 +232,7 @@ export async function runFullImportBatchCore(
   }
 
   const batchSize = options?.batchSize ?? DEFAULT_IMPORT_BATCH_SIZE;
-  const settings = await store.getSettings();
+  const settings = options?.settings ?? (await store.getSettings());
   const skip = options?.resetCursor ? 0 : settings.importCursorSkip;
   const logEntry: SyncLogEntry = {
     id: makeSyncId(),
@@ -252,26 +277,52 @@ export async function runFullImportBatchCore(
 
     const list = data.problemsetQuestionList;
     const nowIso = new Date().toISOString();
+    const slugs = list.questions.map((q) => q.titleSlug);
+
+    // Bulk load once before loop (no per-item store queries).
+    const [existingProblems, existingSolved] = await Promise.all([
+      store.getProblemsBySlugs(slugs),
+      store.getSolvedRecordsBySlugs(slugs),
+    ]);
+    const problemMap = new Map(existingProblems.map((p) => [p.slug, p]));
+    const solvedMap = new Map(existingSolved.map((s) => [s.slug, s]));
+    const problemsToWriteMap = new Map<string, Problem>();
+    const solvedToWriteMap = new Map<string, SolvedRecord>();
     let solvedInBatch = 0;
 
     for (const q of list.questions) {
-      const existingProb = await store.getProblem(q.titleSlug);
-      await store.upsertProblem({
+      const existingProb = problemMap.get(q.titleSlug);
+      const nextTags = q.topicTags.map((t) => t.slug);
+      const nextFrontendId = Number(q.frontendQuestionId) || existingProb?.frontendId || null;
+      const nextPaidOnly = Boolean(q.paidOnly);
+      const nextProblem: Problem = {
         slug: q.titleSlug,
-        frontendId: Number(q.frontendQuestionId) || existingProb?.frontendId || null,
+        frontendId: nextFrontendId,
         title: q.title,
         difficulty: q.difficulty,
-        topicTags: q.topicTags.map((t) => t.slug),
-        paidOnly: Boolean(q.paidOnly),
+        topicTags: nextTags,
+        paidOnly: nextPaidOnly,
         curatedTopic: existingProb?.curatedTopic ?? null,
         curatedPattern: existingProb?.curatedPattern ?? null,
         curatedOrder: existingProb?.curatedOrder ?? null,
         validatedAt: nowIso,
-      });
+      };
+      const probChanged =
+        !existingProb ||
+        !existingProb.validatedAt ||
+        existingProb.frontendId !== nextProblem.frontendId ||
+        existingProb.title !== nextProblem.title ||
+        existingProb.difficulty !== nextProblem.difficulty ||
+        existingProb.paidOnly !== nextProblem.paidOnly ||
+        !sameStringArray(existingProb.topicTags, nextProblem.topicTags);
+      problemMap.set(q.titleSlug, nextProblem);
+      if (probChanged) {
+        problemsToWriteMap.set(q.titleSlug, nextProblem);
+      }
 
       if (q.status === 'ac' || q.status === 'AC') {
-        const prev = await store.getSolvedRecord(q.titleSlug);
-        await store.upsertSolvedRecord({
+        const prev = solvedMap.get(q.titleSlug);
+        const nextRec: SolvedRecord = {
           slug: q.titleSlug,
           status: 'solved',
           firstAcceptedAt: prev?.firstAcceptedAt ?? null,
@@ -279,14 +330,25 @@ export async function runFullImportBatchCore(
           failedAttempts: prev?.failedAttempts ?? 0,
           lastFailedAt: prev?.lastFailedAt ?? null,
           updatedAt: nowIso,
-        });
+        };
+        if (!prev || prev.status !== 'solved') {
+          solvedMap.set(q.titleSlug, nextRec);
+          solvedToWriteMap.set(q.titleSlug, nextRec);
+        }
         solvedInBatch++;
       }
     }
 
+    if (problemsToWriteMap.size > 0) {
+      await store.upsertProblemsBulk(Array.from(problemsToWriteMap.values()));
+    }
+    if (solvedToWriteMap.size > 0) {
+      await store.upsertSolvedRecordsBulk(Array.from(solvedToWriteMap.values()));
+    }
+
     const nextSkip = skip + list.questions.length;
     const hasMore = nextSkip < list.total && list.questions.length > 0;
-    const newlyMarked = await reconcileSolvedAssignments(store, nowIso);
+    const newlyMarked = await reconcileSolvedAssignments(store, nowIso, { solvedMap });
 
     await store.updateSettings({
       leetcodeUsername: username,
@@ -421,22 +483,44 @@ export async function runIncrementalSyncCore(
     let acceptedSeen = 0;
 
     const ordered = [...submissions].sort((a, b) => Number(a.timestamp) - Number(b.timestamp));
+    const subIds = ordered.map((s) => String(s.id));
+    const slugs = ordered.map((s) => s.titleSlug);
+
+    // Bulk load once before loop (no per-item store queries).
+    const [existingSubIds, existingProblems, existingSolved] = await Promise.all([
+      store.getExistingSubmissionIds(subIds),
+      store.getProblemsBySlugs(slugs),
+      store.getSolvedRecordsBySlugs(slugs),
+    ]);
+
+    const seenSubIds = new Set(existingSubIds);
+    const problemMap = new Map(existingProblems.map((p) => [p.slug, p]));
+    const solvedMap = new Map(existingSolved.map((s) => [s.slug, s]));
+    const newSubs: SubmissionRecord[] = [];
+    const problemsToWriteMap = new Map<string, Problem>();
+    const dirtySolvedSlugs = new Set<string>();
+    const pendingRevisionTriggers: Array<{ slug: string; scheduledAt: string }> = [];
 
     for (const sub of ordered) {
+      const subId = String(sub.id);
       const submittedAt = new Date(Number(sub.timestamp) * 1000).toISOString();
       const isAccepted = sub.statusDisplay === 'Accepted';
-      const isNew = await store.insertSubmission({
-        id: String(sub.id),
-        slug: sub.titleSlug,
-        statusDisplay: sub.statusDisplay,
-        submittedAt,
-        lang: sub.lang ?? null,
-        isAccepted,
-      });
+      const isNew = !seenSubIds.has(subId);
 
-      const existingProb = await store.getProblem(sub.titleSlug);
-      if (!existingProb) {
-        await store.upsertProblem({
+      if (isNew) {
+        seenSubIds.add(subId);
+        newSubs.push({
+          id: subId,
+          slug: sub.titleSlug,
+          statusDisplay: sub.statusDisplay,
+          submittedAt,
+          lang: sub.lang ?? null,
+          isAccepted,
+        });
+      }
+
+      if (!problemMap.has(sub.titleSlug)) {
+        const created: Problem = {
           slug: sub.titleSlug,
           frontendId: null,
           title: sub.title,
@@ -447,14 +531,16 @@ export async function runIncrementalSyncCore(
           curatedPattern: null,
           curatedOrder: null,
           validatedAt: nowIso,
-        });
+        };
+        problemMap.set(sub.titleSlug, created);
+        problemsToWriteMap.set(sub.titleSlug, created);
       }
 
-      const prev = await store.getSolvedRecord(sub.titleSlug);
+      const prev = solvedMap.get(sub.titleSlug);
       if (isAccepted) {
         acceptedSeen++;
         const hadPriorFailure = (prev?.failedAttempts ?? 0) > 0 && prev?.status !== 'solved';
-        await store.upsertSolvedRecord({
+        const nextRec: SolvedRecord = {
           slug: sub.titleSlug,
           status: 'solved',
           firstAcceptedAt: prev?.firstAcceptedAt ?? submittedAt,
@@ -465,26 +551,88 @@ export async function runIncrementalSyncCore(
           failedAttempts: prev?.failedAttempts ?? 0,
           lastFailedAt: prev?.lastFailedAt ?? null,
           updatedAt: nowIso,
-        });
+        };
+        const changed =
+          !prev ||
+          prev.status !== nextRec.status ||
+          prev.firstAcceptedAt !== nextRec.firstAcceptedAt ||
+          prev.lastAcceptedAt !== nextRec.lastAcceptedAt ||
+          prev.failedAttempts !== nextRec.failedAttempts ||
+          prev.lastFailedAt !== nextRec.lastFailedAt;
+        if (changed) {
+          solvedMap.set(sub.titleSlug, nextRec);
+          dirtySolvedSlugs.add(sub.titleSlug);
+        }
         if (isNew && hadPriorFailure) {
-          await scheduleRevision(store, sub.titleSlug, 'failed_before_solve', todayKey, 1, submittedAt);
+          pendingRevisionTriggers.push({ slug: sub.titleSlug, scheduledAt: submittedAt });
         }
       } else {
         failedSlugs.add(sub.titleSlug);
-        await store.upsertSolvedRecord({
+        const nextRec: SolvedRecord = {
           slug: sub.titleSlug,
           status: prev?.status === 'solved' ? 'solved' : 'attempted',
           firstAcceptedAt: prev?.firstAcceptedAt ?? null,
           lastAcceptedAt: prev?.lastAcceptedAt ?? null,
           failedAttempts: (prev?.failedAttempts ?? 0) + (isNew ? 1 : 0),
           lastFailedAt:
-            !prev?.lastFailedAt || submittedAt > prev.lastFailedAt ? submittedAt : prev.lastFailedAt,
+            !prev?.lastFailedAt || submittedAt > prev.lastFailedAt
+              ? submittedAt
+              : prev.lastFailedAt,
           updatedAt: nowIso,
-        });
+        };
+        const changed =
+          !prev ||
+          prev.status !== nextRec.status ||
+          prev.firstAcceptedAt !== nextRec.firstAcceptedAt ||
+          prev.lastAcceptedAt !== nextRec.lastAcceptedAt ||
+          prev.failedAttempts !== nextRec.failedAttempts ||
+          prev.lastFailedAt !== nextRec.lastFailedAt;
+        if (changed) {
+          solvedMap.set(sub.titleSlug, nextRec);
+          dirtySolvedSlugs.add(sub.titleSlug);
+        }
       }
     }
 
-    const newlyMarked = await reconcileSolvedAssignments(store, nowIso);
+    // Schedule any needed revisions from a single bulk read.
+    let loadedRevisions: RevisionItem[] | undefined;
+    const revisionsToWrite: RevisionItem[] = [];
+    if (pendingRevisionTriggers.length > 0) {
+      loadedRevisions = await store.listRevisions();
+      for (const trigger of pendingRevisionTriggers) {
+        const created = buildScheduledRevision(
+          loadedRevisions,
+          trigger.slug,
+          'failed_before_solve',
+          todayKey,
+          1,
+          trigger.scheduledAt
+        );
+        if (created) {
+          loadedRevisions.push(created);
+          revisionsToWrite.push(created);
+        }
+      }
+    }
+
+    if (newSubs.length > 0) {
+      await store.insertSubmissionsBulk(newSubs);
+    }
+    if (problemsToWriteMap.size > 0) {
+      await store.upsertProblemsBulk(Array.from(problemsToWriteMap.values()));
+    }
+    if (dirtySolvedSlugs.size > 0) {
+      const recordsToWrite = Array.from(dirtySolvedSlugs, (s) => solvedMap.get(s)!);
+      await store.upsertSolvedRecordsBulk(recordsToWrite);
+    }
+    if (revisionsToWrite.length > 0) {
+      await store.upsertRevisionsBulk(revisionsToWrite);
+    }
+
+    const newlyMarked = await reconcileSolvedAssignments(store, nowIso, {
+      solvedMap,
+      revisions: loadedRevisions,
+    });
     await store.updateSettings({
       leetcodeUsername: username,
       profileTotalSolved: profileTotal,

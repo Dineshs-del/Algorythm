@@ -56,10 +56,143 @@ function parseArr<T>(raw: unknown): T[] {
   }
 }
 
+const D1_MAX_IN_PARAMS = 90;
+const D1_MAX_BATCH_STATEMENTS = 100;
+
+function chunkArray<T>(items: T[], size = D1_MAX_IN_PARAMS): T[][] {
+  if (items.length === 0) return [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function uniqueStrings(items: string[]): string[] {
+  return Array.from(new Set(items.filter(Boolean)));
+}
+
 const seededDbs = new WeakSet<D1Database>();
 
 export class D1CoachStore implements CoachStore {
   constructor(private readonly db: D1Database) {}
+
+  private async execBatch(statements: D1PreparedStatement[]): Promise<void> {
+    if (statements.length === 0) return;
+    if (typeof this.db.batch === 'function') {
+      for (let i = 0; i < statements.length; i += D1_MAX_BATCH_STATEMENTS) {
+        await this.db.batch(statements.slice(i, i + D1_MAX_BATCH_STATEMENTS));
+      }
+      return;
+    }
+    for (const stmt of statements) {
+      await stmt.run();
+    }
+  }
+
+  private mapProblem(r: Record<string, unknown>): Problem {
+    return {
+      slug: String(r.slug),
+      frontendId: r.frontend_id == null ? null : Number(r.frontend_id),
+      title: String(r.title),
+      difficulty: String(r.difficulty) as Difficulty,
+      topicTags: parseArr<string>(r.topic_tags),
+      paidOnly: Number(r.paid_only) === 1,
+      curatedTopic: r.curated_topic ? String(r.curated_topic) : null,
+      curatedPattern: r.curated_pattern ? String(r.curated_pattern) : null,
+      curatedOrder: r.curated_order == null ? null : Number(r.curated_order),
+      validatedAt: r.validated_at ? String(r.validated_at) : null,
+    };
+  }
+
+  private mapSolved(r: Record<string, unknown>): SolvedRecord {
+    return {
+      slug: String(r.slug),
+      status: String(r.status) as SolvedStatus,
+      firstAcceptedAt: r.first_accepted_at ? String(r.first_accepted_at) : null,
+      lastAcceptedAt: r.last_accepted_at ? String(r.last_accepted_at) : null,
+      failedAttempts: Number(r.failed_attempts ?? 0),
+      lastFailedAt: r.last_failed_at ? String(r.last_failed_at) : null,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private prepareUpsertProblem(p: Problem): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           frontend_id = COALESCE(excluded.frontend_id, problems.frontend_id),
+           title = excluded.title,
+           difficulty = excluded.difficulty,
+           topic_tags = excluded.topic_tags,
+           paid_only = excluded.paid_only,
+           curated_topic = COALESCE(problems.curated_topic, excluded.curated_topic),
+           curated_pattern = COALESCE(problems.curated_pattern, excluded.curated_pattern),
+           curated_order = COALESCE(problems.curated_order, excluded.curated_order),
+           validated_at = COALESCE(excluded.validated_at, problems.validated_at)`
+      )
+      .bind(
+        p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.topicTags),
+        p.paidOnly ? 1 : 0, p.curatedTopic, p.curatedPattern, p.curatedOrder, p.validatedAt
+      );
+  }
+
+  private prepareUpsertSolved(r: SolvedRecord): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO solved_records (slug, status, first_accepted_at, last_accepted_at, failed_attempts, last_failed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           status = CASE
+             WHEN solved_records.status = 'solved' OR excluded.status = 'solved' THEN 'solved'
+             ELSE excluded.status
+           END,
+           first_accepted_at = COALESCE(solved_records.first_accepted_at, excluded.first_accepted_at),
+           last_accepted_at = CASE
+             WHEN excluded.last_accepted_at IS NULL THEN solved_records.last_accepted_at
+             WHEN solved_records.last_accepted_at IS NULL THEN excluded.last_accepted_at
+             WHEN excluded.last_accepted_at > solved_records.last_accepted_at THEN excluded.last_accepted_at
+             ELSE solved_records.last_accepted_at
+           END,
+           failed_attempts = MAX(solved_records.failed_attempts, excluded.failed_attempts),
+           last_failed_at = CASE
+             WHEN excluded.last_failed_at IS NULL THEN solved_records.last_failed_at
+             WHEN solved_records.last_failed_at IS NULL THEN excluded.last_failed_at
+             WHEN excluded.last_failed_at > solved_records.last_failed_at THEN excluded.last_failed_at
+             ELSE solved_records.last_failed_at
+           END,
+           updated_at = excluded.updated_at`
+      )
+      .bind(r.slug, r.status, r.firstAcceptedAt, r.lastAcceptedAt, r.failedAttempts, r.lastFailedAt, r.updatedAt);
+  }
+
+  private prepareInsertSubmission(s: SubmissionRecord): D1PreparedStatement {
+    return this.db
+      .prepare('INSERT OR IGNORE INTO submissions (id, slug, status_display, submitted_at, lang, is_accepted) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(s.id, s.slug, s.statusDisplay, s.submittedAt, s.lang, s.isAccepted ? 1 : 0);
+  }
+
+  private prepareUpsertAssignment(a: DailyAssignment): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO daily_assignments (id, date_key, slug, source, status, carry_over_from, revision_id, revision_stage, scheduled_at, completed_at, position, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET date_key = excluded.date_key, slug = excluded.slug, source = excluded.source, status = excluded.status, carry_over_from = excluded.carry_over_from, revision_id = excluded.revision_id, revision_stage = excluded.revision_stage, scheduled_at = excluded.scheduled_at, completed_at = excluded.completed_at, position = excluded.position, notes = excluded.notes`
+      )
+      .bind(a.id, a.dateKey, a.slug, a.source, a.status, a.carryOverFrom, a.revisionId, a.revisionStage, a.scheduledAt, a.completedAt, a.position, a.notes);
+  }
+
+  private prepareUpsertRevision(item: RevisionItem): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO revision_queue (id, slug, stage, due_date, scheduled_at, reason, status, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET stage = excluded.stage, due_date = excluded.due_date, scheduled_at = excluded.scheduled_at, reason = excluded.reason, status = excluded.status, completed_at = excluded.completed_at`
+      )
+      .bind(item.id, item.slug, item.stage, item.dueDate, item.scheduledAt, item.reason, item.status, item.completedAt);
+  }
 
   async ensureSeeded(): Promise<void> {
     if (seededDbs.has(this.db)) return;
@@ -161,105 +294,95 @@ export class D1CoachStore implements CoachStore {
 
   async listProblems(): Promise<Problem[]> {
     const { results } = await this.db.prepare('SELECT * FROM problems').all();
-    return results.map((r) => ({
-      slug: String(r.slug),
-      frontendId: r.frontend_id == null ? null : Number(r.frontend_id),
-      title: String(r.title),
-      difficulty: String(r.difficulty) as Difficulty,
-      topicTags: parseArr<string>(r.topic_tags),
-      paidOnly: Number(r.paid_only) === 1,
-      curatedTopic: r.curated_topic ? String(r.curated_topic) : null,
-      curatedPattern: r.curated_pattern ? String(r.curated_pattern) : null,
-      curatedOrder: r.curated_order == null ? null : Number(r.curated_order),
-      validatedAt: r.validated_at ? String(r.validated_at) : null,
-    }));
+    return results.map((r) => this.mapProblem(r));
   }
 
   async getProblem(slug: string): Promise<Problem | null> {
     const r = await this.db.prepare('SELECT * FROM problems WHERE slug = ?').bind(slug).first();
-    if (!r) return null;
-    return {
-      slug: String(r.slug),
-      frontendId: r.frontend_id == null ? null : Number(r.frontend_id),
-      title: String(r.title),
-      difficulty: String(r.difficulty) as Difficulty,
-      topicTags: parseArr<string>(r.topic_tags),
-      paidOnly: Number(r.paid_only) === 1,
-      curatedTopic: r.curated_topic ? String(r.curated_topic) : null,
-      curatedPattern: r.curated_pattern ? String(r.curated_pattern) : null,
-      curatedOrder: r.curated_order == null ? null : Number(r.curated_order),
-      validatedAt: r.validated_at ? String(r.validated_at) : null,
-    };
+    return r ? this.mapProblem(r) : null;
+  }
+
+  async getProblemsBySlugs(slugs: string[]): Promise<Problem[]> {
+    const unique = uniqueStrings(slugs);
+    if (unique.length === 0) return [];
+    const out: Problem[] = [];
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const { results } = await this.db
+        .prepare(`SELECT * FROM problems WHERE slug IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const r of results) out.push(this.mapProblem(r));
+    }
+    return out;
   }
 
   async upsertProblem(p: Problem): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO problems (slug, frontend_id, title, difficulty, topic_tags, paid_only, curated_topic, curated_pattern, curated_order, validated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(slug) DO UPDATE SET
-           frontend_id = COALESCE(excluded.frontend_id, problems.frontend_id),
-           title = excluded.title, difficulty = excluded.difficulty,
-           topic_tags = excluded.topic_tags, paid_only = excluded.paid_only,
-           validated_at = COALESCE(excluded.validated_at, problems.validated_at)`
-      )
-      .bind(
-        p.slug, p.frontendId, p.title, p.difficulty, JSON.stringify(p.topicTags),
-        p.paidOnly ? 1 : 0, p.curatedTopic, p.curatedPattern, p.curatedOrder, p.validatedAt
-      )
-      .run();
+    await this.prepareUpsertProblem(p).run();
+  }
+
+  async upsertProblemsBulk(problems: Problem[]): Promise<void> {
+    if (problems.length === 0) return;
+    await this.execBatch(problems.map((p) => this.prepareUpsertProblem(p)));
   }
 
   async listSolvedRecords(): Promise<SolvedRecord[]> {
     const { results } = await this.db.prepare('SELECT * FROM solved_records').all();
-    return results.map((r) => ({
-      slug: String(r.slug),
-      status: String(r.status) as SolvedStatus,
-      firstAcceptedAt: r.first_accepted_at ? String(r.first_accepted_at) : null,
-      lastAcceptedAt: r.last_accepted_at ? String(r.last_accepted_at) : null,
-      failedAttempts: Number(r.failed_attempts ?? 0),
-      lastFailedAt: r.last_failed_at ? String(r.last_failed_at) : null,
-      updatedAt: String(r.updated_at),
-    }));
+    return results.map((r) => this.mapSolved(r));
   }
 
   async getSolvedRecord(slug: string): Promise<SolvedRecord | null> {
     const r = await this.db.prepare('SELECT * FROM solved_records WHERE slug = ?').bind(slug).first();
-    if (!r) return null;
-    return {
-      slug: String(r.slug),
-      status: String(r.status) as SolvedStatus,
-      firstAcceptedAt: r.first_accepted_at ? String(r.first_accepted_at) : null,
-      lastAcceptedAt: r.last_accepted_at ? String(r.last_accepted_at) : null,
-      failedAttempts: Number(r.failed_attempts ?? 0),
-      lastFailedAt: r.last_failed_at ? String(r.last_failed_at) : null,
-      updatedAt: String(r.updated_at),
-    };
+    return r ? this.mapSolved(r) : null;
+  }
+
+  async getSolvedRecordsBySlugs(slugs: string[]): Promise<SolvedRecord[]> {
+    const unique = uniqueStrings(slugs);
+    if (unique.length === 0) return [];
+    const out: SolvedRecord[] = [];
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const { results } = await this.db
+        .prepare(`SELECT * FROM solved_records WHERE slug IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const r of results) out.push(this.mapSolved(r));
+    }
+    return out;
   }
 
   async upsertSolvedRecord(r: SolvedRecord): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO solved_records (slug, status, first_accepted_at, last_accepted_at, failed_attempts, last_failed_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(slug) DO UPDATE SET
-           status = excluded.status,
-           first_accepted_at = COALESCE(solved_records.first_accepted_at, excluded.first_accepted_at),
-           last_accepted_at = COALESCE(excluded.last_accepted_at, solved_records.last_accepted_at),
-           failed_attempts = MAX(solved_records.failed_attempts, excluded.failed_attempts),
-           last_failed_at = COALESCE(excluded.last_failed_at, solved_records.last_failed_at),
-           updated_at = excluded.updated_at`
-      )
-      .bind(r.slug, r.status, r.firstAcceptedAt, r.lastAcceptedAt, r.failedAttempts, r.lastFailedAt, r.updatedAt)
-      .run();
+    await this.prepareUpsertSolved(r).run();
+  }
+
+  async upsertSolvedRecordsBulk(records: SolvedRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    await this.execBatch(records.map((r) => this.prepareUpsertSolved(r)));
+  }
+
+  async getExistingSubmissionIds(ids: string[]): Promise<Set<string>> {
+    const unique = uniqueStrings(ids);
+    const found = new Set<string>();
+    if (unique.length === 0) return found;
+    for (const chunk of chunkArray(unique)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const { results } = await this.db
+        .prepare(`SELECT id FROM submissions WHERE id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const r of results) found.add(String(r.id));
+    }
+    return found;
   }
 
   async insertSubmission(s: SubmissionRecord): Promise<boolean> {
-    const res = await this.db
-      .prepare('INSERT OR IGNORE INTO submissions (id, slug, status_display, submitted_at, lang, is_accepted) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(s.id, s.slug, s.statusDisplay, s.submittedAt, s.lang, s.isAccepted ? 1 : 0)
-      .run();
+    const res = await this.prepareInsertSubmission(s).run();
     return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  async insertSubmissionsBulk(subs: SubmissionRecord[]): Promise<void> {
+    if (subs.length === 0) return;
+    await this.execBatch(subs.map((s) => this.prepareInsertSubmission(s)));
   }
 
   async listRecentSubmissions(slug?: string, limit = 50): Promise<SubmissionRecord[]> {
@@ -356,14 +479,12 @@ export class D1CoachStore implements CoachStore {
   }
 
   async upsertAssignment(a: DailyAssignment): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO daily_assignments (id, date_key, slug, source, status, carry_over_from, revision_id, revision_stage, scheduled_at, completed_at, position, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET date_key = excluded.date_key, slug = excluded.slug, source = excluded.source, status = excluded.status, carry_over_from = excluded.carry_over_from, revision_id = excluded.revision_id, revision_stage = excluded.revision_stage, scheduled_at = excluded.scheduled_at, completed_at = excluded.completed_at, position = excluded.position, notes = excluded.notes`
-      )
-      .bind(a.id, a.dateKey, a.slug, a.source, a.status, a.carryOverFrom, a.revisionId, a.revisionStage, a.scheduledAt, a.completedAt, a.position, a.notes)
-      .run();
+    await this.prepareUpsertAssignment(a).run();
+  }
+
+  async upsertAssignmentsBulk(items: DailyAssignment[]): Promise<void> {
+    if (items.length === 0) return;
+    await this.execBatch(items.map((a) => this.prepareUpsertAssignment(a)));
   }
 
   async deleteAssignment(id: string): Promise<void> {
@@ -399,14 +520,12 @@ export class D1CoachStore implements CoachStore {
   }
 
   async upsertRevision(item: RevisionItem): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO revision_queue (id, slug, stage, due_date, scheduled_at, reason, status, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET stage = excluded.stage, due_date = excluded.due_date, scheduled_at = excluded.scheduled_at, reason = excluded.reason, status = excluded.status, completed_at = excluded.completed_at`
-      )
-      .bind(item.id, item.slug, item.stage, item.dueDate, item.scheduledAt, item.reason, item.status, item.completedAt)
-      .run();
+    await this.prepareUpsertRevision(item).run();
+  }
+
+  async upsertRevisionsBulk(items: RevisionItem[]): Promise<void> {
+    if (items.length === 0) return;
+    await this.execBatch(items.map((item) => this.prepareUpsertRevision(item)));
   }
 
   async listChatMessages(limit = 60): Promise<ChatMessage[]> {
@@ -474,13 +593,16 @@ export class D1CoachStore implements CoachStore {
 
   async updateSettings(patch: Partial<CoachSettings>): Promise<CoachSettings> {
     const now = new Date().toISOString();
+    const statements: D1PreparedStatement[] = [];
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined) continue;
-      await this.db
-        .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
-        .bind(k, JSON.stringify(v), now)
-        .run();
+      statements.push(
+        this.db
+          .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+          .bind(k, JSON.stringify(v), now)
+      );
     }
+    await this.execBatch(statements);
     return this.getSettings();
   }
 
