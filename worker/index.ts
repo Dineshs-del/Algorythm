@@ -203,7 +203,12 @@ function verifyMcpAuth(request: Request, url: URL, env: Env): { ok: boolean; sta
   }
   // Option 1: Secret URL path (/mcp/<MCP_TOKEN>) — works with Claude custom connectors without beta headers
   if (url.pathname.startsWith('/mcp/')) {
-    const presented = decodeURIComponent(url.pathname.slice('/mcp/'.length)).trim();
+    let presented = '';
+    try {
+      presented = decodeURIComponent(url.pathname.slice('/mcp/'.length)).trim();
+    } catch {
+      return { ok: false, status: 401, error: 'Invalid MCP secret URL.' };
+    }
     return constantTimeEquals(presented, configured)
       ? { ok: true, status: 200 }
       : { ok: false, status: 401, error: 'Invalid MCP secret URL.' };

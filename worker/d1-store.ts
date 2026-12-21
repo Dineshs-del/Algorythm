@@ -56,13 +56,13 @@ function parseArr<T>(raw: unknown): T[] {
   }
 }
 
-let seededIsolate = false;
+const seededDbs = new WeakSet<D1Database>();
 
 export class D1CoachStore implements CoachStore {
   constructor(private readonly db: D1Database) {}
 
   async ensureSeeded(): Promise<void> {
-    if (seededIsolate) return;
+    if (seededDbs.has(this.db)) return;
 
     // Single D1 query check — avoids ~112 queries on every request (free plan allows 50).
     const counts = await this.db
@@ -83,7 +83,7 @@ export class D1CoachStore implements CoachStore {
       problemCount >= SEED_PROBLEMS.length &&
       settingsCount > 0
     ) {
-      seededIsolate = true;
+      seededDbs.add(this.db);
       return;
     }
 
@@ -144,7 +144,7 @@ export class D1CoachStore implements CoachStore {
       }
     }
 
-    seededIsolate = true;
+    seededDbs.add(this.db);
   }
 
   async listTopics(): Promise<TopicDefinition[]> {
