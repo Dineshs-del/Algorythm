@@ -125,6 +125,22 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
                 : 'Unlock'}
           </button>
         </form>
+
+        <div className="mt-5 flex items-center justify-center gap-4 border-t border-[#ECEEF2] pt-4 text-center">
+          <a
+            href="/?preview=bunny"
+            className="text-sm font-medium text-[#C25A1A] hover:underline whitespace-nowrap"
+          >
+            Open 3D Bunny Preview
+          </a>
+          <span className="text-[#D1D5DB]" aria-hidden="true">·</span>
+          <a
+            href="/avatar-demo.html"
+            className="text-xs font-medium text-[#6B7280] hover:underline whitespace-nowrap"
+          >
+            Earlier Demos
+          </a>
+        </div>
       </div>
     </div>
   );

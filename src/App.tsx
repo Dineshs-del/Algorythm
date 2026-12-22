@@ -7,6 +7,7 @@ import {
   Settings,
   WifiOff,
 } from 'lucide-react';
+import { AlgorythmBunnyPreview } from './components/AlgorythmBunnyPreview.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
@@ -32,7 +33,18 @@ const NAV_ITEMS: Array<{ id: Screen; label: string; icon: typeof CalendarCheck }
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+function isBunnyPreview(): boolean {
+  return new URLSearchParams(window.location.search).get('preview') === 'bunny';
+}
+
 export default function App() {
+  if (isBunnyPreview()) {
+    return <AlgorythmBunnyPreview />;
+  }
+  return <CoachApp />;
+}
+
+function CoachApp() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [screen, setScreen] = useState<Screen>(() => readInitialScreen());
   const [summary, setSummary] = useState<AppSummaryResponse | null>(null);
@@ -169,14 +181,22 @@ export default function App() {
           })}
         </nav>
 
-        {summary && (
-          <div className="border-t border-[#ECEEF2] px-6 py-4 text-xs text-[#6B7280]">
-            <p className="font-medium text-[#374151]">{summary.progress.weekPlan.topicName}</p>
-            <p className="mt-0.5 tabular-nums">
-              {summary.progress.streakDays}-day streak · Asia/Kolkata
-            </p>
-          </div>
-        )}
+        <div className="border-t border-[#ECEEF2] px-6 py-4 text-xs text-[#6B7280]">
+          {summary && (
+            <>
+              <p className="font-medium text-[#374151]">{summary.progress.weekPlan.topicName}</p>
+              <p className="mt-0.5 tabular-nums">
+                {summary.progress.streakDays}-day streak · Asia/Kolkata
+              </p>
+            </>
+          )}
+          <a
+            href="/?preview=bunny"
+            className="mt-2 inline-block text-xs font-medium text-[#C25A1A] hover:underline whitespace-nowrap"
+          >
+            3D Bunny Preview
+          </a>
+        </div>
       </aside>
 
       {/* Main shell */}
@@ -186,15 +206,23 @@ export default function App() {
           <span className="font-display text-base font-bold tracking-tight text-[#111827] whitespace-nowrap">
             LeetCode Coach
           </span>
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void handleSyncNow()}
-            aria-label="Sync with LeetCode"
-            className="inline-flex h-[40px] w-[40px] items-center justify-center rounded-lg text-[#374151] hover:bg-[#F3F4F6] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <a
+              href="/?preview=bunny"
+              className="rounded-lg px-2.5 py-2 text-xs font-medium text-[#C25A1A] hover:bg-[#FFF5EC] whitespace-nowrap shrink-0"
+            >
+              3D Bunny
+            </a>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleSyncNow()}
+              aria-label="Sync with LeetCode"
+              className="inline-flex h-[40px] w-[40px] items-center justify-center rounded-lg text-[#374151] hover:bg-[#F3F4F6] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            </button>
+          </div>
         </header>
 
         {!isOnline && (

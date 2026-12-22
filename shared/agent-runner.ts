@@ -1,9 +1,10 @@
+import { buildPatternStruggleSummary } from './algorythm.ts';
 import {
   GEMINI_FUNCTION_TOOLS,
   executeCoachTool,
 } from './agent-tools.ts';
 import type { CoachStore } from './db-interface.ts';
-import { COACH_SYSTEM_INSTRUCTION } from './system-prompt.ts';
+import { buildCoachSystemInstruction } from './system-prompt.ts';
 import type { ChatMessage, SyncResult, ToolEvent } from './types.ts';
 
 export const MAX_TOOL_ROUNDS = 5;
@@ -229,13 +230,13 @@ export async function consumeInteractionStream(
 export function formatAgentError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw)) {
-    return 'Gemini hit its rate limit right now. Please wait a minute and try again (or switch GEMINI_MODEL / upgrade your API tier).';
+    return 'The AI model hit its rate limit right now. Please wait a minute and try again, or switch AI_PROVIDER / model in server settings.';
   }
   if (/401|403|PERMISSION_DENIED|API_KEY_INVALID/i.test(raw)) {
-    return 'Gemini API key was rejected. Check GEMINI_API_KEY in Settings > Secrets.';
+    return 'The AI API key was rejected. Check GEMINI_API_KEY (or AI_API_KEY) in server secrets.';
   }
-  if (/not configured/i.test(raw)) {
-    return 'GEMINI_API_KEY is not configured. You can still manage Today, Progress, Settings, and sync without AI.';
+  if (/not configured|No AI model/i.test(raw)) {
+    return 'No AI model is configured right now. You can still manage Today, Progress, Settings, sync, and reminders without AI.';
   }
   return raw;
 }
@@ -265,13 +266,22 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
     content: userMessage,
     toolEvents: [],
     changedEntities: [],
+    origin: 'user',
+    mood: null,
     createdAt: new Date().toISOString(),
   };
   await store.appendChatMessage(userMsg);
   callbacks.onUserSaved?.(userMsg);
 
-  const history = await store.listChatMessages(16);
+  const [history, problems, solvedRecords, revisions] = await Promise.all([
+    store.listChatMessages(16),
+    store.listProblems(),
+    store.listSolvedRecords(),
+    store.listRevisions(),
+  ]);
   const prior = history.slice(0, -1);
+  const patternMemory = buildPatternStruggleSummary(problems, solvedRecords, revisions).summaryText;
+  const systemInstruction = buildCoachSystemInstruction(patternMemory);
 
   let workingInput: Array<Record<string, unknown>> = prior.map((m) => ({
     type: m.role === 'user' ? 'user_input' : 'model_output',
@@ -289,7 +299,7 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const stream = await createStream({
       input: workingInput,
-      systemInstruction: COACH_SYSTEM_INSTRUCTION,
+      systemInstruction,
       tools: GEMINI_FUNCTION_TOOLS,
     });
 
@@ -358,6 +368,8 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
     content: assistantText.trim(),
     toolEvents,
     changedEntities,
+    origin: 'assistant',
+    mood: 'waiting',
     createdAt: new Date().toISOString(),
   };
   await store.appendChatMessage(assistantMsg);

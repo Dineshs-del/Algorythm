@@ -536,14 +536,25 @@ export class D1CoachStore implements CoachStore {
       content: String(r.content),
       toolEvents: parseArr(r.tool_events),
       changedEntities: parseArr<string>(r.changed_entities),
+      origin: (r.origin ? String(r.origin) : r.role === 'user' ? 'user' : 'assistant') as ChatMessage['origin'],
+      mood: r.mood ? (String(r.mood) as ChatMessage['mood']) : null,
       createdAt: String(r.created_at),
     }));
   }
 
   async appendChatMessage(msg: ChatMessage): Promise<void> {
     await this.db
-      .prepare('INSERT INTO chat_messages (id, role, content, tool_events, changed_entities, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(msg.id, msg.role, msg.content, JSON.stringify(msg.toolEvents), JSON.stringify(msg.changedEntities), msg.createdAt)
+      .prepare('INSERT INTO chat_messages (id, role, content, tool_events, changed_entities, origin, mood, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(
+        msg.id,
+        msg.role,
+        msg.content,
+        JSON.stringify(msg.toolEvents),
+        JSON.stringify(msg.changedEntities),
+        msg.origin ?? (msg.role === 'user' ? 'user' : 'assistant'),
+        msg.mood ?? null,
+        msg.createdAt
+      )
       .run();
   }
 
@@ -638,6 +649,14 @@ export class D1CoachStore implements CoachStore {
   async hasNotificationBeenSent(key: string): Promise<boolean> {
     const r = await this.db.prepare('SELECT dedupe_key FROM notification_log WHERE dedupe_key = ?').bind(key).first();
     return Boolean(r);
+  }
+
+  async getRecentNotificationKeys(sinceIso: string): Promise<string[]> {
+    const { results } = await this.db
+      .prepare('SELECT dedupe_key FROM notification_log WHERE sent_at >= ?')
+      .bind(sinceIso)
+      .all();
+    return results.map((r) => String(r.dedupe_key));
   }
 
   async recordNotificationSent(key: string, kind: string, count: number): Promise<void> {

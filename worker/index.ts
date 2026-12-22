@@ -1,8 +1,14 @@
-import { GoogleGenAI } from '@google/genai';
+import {
+  canSendProactiveUpdate,
+  composeProactiveMessage,
+  getIstDayStartIso,
+  isQuietHoursIst,
+  makeProactiveChatMessage,
+  type ProactiveMessage,
+} from '../shared/algorythm.ts';
 import {
   formatAgentError,
   runCoachAgentTurn,
-  type StreamEventLike,
 } from '../shared/agent-runner.ts';
 import { TOOL_DEFINITIONS, executeCoachTool } from '../shared/agent-tools.ts';
 import {
@@ -10,6 +16,10 @@ import {
   runFullImportBatchCore,
   runIncrementalSyncCore,
 } from '../shared/leetcode-core.ts';
+import {
+  createProviderStream,
+  resolveAiProvider,
+} from '../shared/llm-provider.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -28,6 +38,7 @@ import {
   isWithinReminderWindow,
   parseHHMM,
 } from '../shared/timezone.ts';
+import type { SyncResult } from '../shared/types.ts';
 import { sendWebPushViaFetch } from '../shared/webpush-crypto.ts';
 import { D1CoachStore, type D1Database } from './d1-store.ts';
 
@@ -36,6 +47,10 @@ export interface Env {
   ASSETS: { fetch(req: Request): Promise<Response> };
   LEETCODE_SESSION?: string;
   LEETCODE_CSRF_TOKEN?: string;
+  AI_PROVIDER?: string;
+  AI_API_KEY?: string;
+  AI_BASE_URL?: string;
+  AI_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   APP_PASSPHRASE?: string;
@@ -310,8 +325,7 @@ function handleChatStream(
   userMessage: string
 ): Response {
   const encoder = new TextEncoder();
-  const model = env.GEMINI_MODEL?.trim() || 'gemini-helium';
-  const apiKey = env.GEMINI_API_KEY?.trim();
+  const provider = resolveAiProvider(env);
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -319,36 +333,23 @@ function handleChatStream(
         controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
       };
 
-      if (!apiKey) {
+      if (!provider.configured) {
         writeSse('error', {
           message:
-            'GEMINI_API_KEY is not configured. Today, Progress, Settings, and LeetCode sync keep working without it.',
+            provider.kind === 'none'
+              ? 'AI chat is turned off (AI_PROVIDER=none). Sync, planning, proactive check-ins, and reminders still work normally.'
+              : 'No AI model key is configured right now. Sync, planning, proactive check-ins, and reminders keep working without it.',
         });
         controller.close();
         return;
       }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
 
       try {
         await runCoachAgentTurn({
           store,
           runSync: () => runSync(store, env, 'manual'),
           userMessage,
-          createStream: async ({ input, systemInstruction, tools }) => {
-            const s = await ai.interactions.create({
-              model,
-              input: input as never,
-              system_instruction: systemInstruction,
-              tools: tools as never,
-              stream: true,
-              store: false,
-            });
-            return s as unknown as AsyncIterable<StreamEventLike>;
-          },
+          createStream: (params) => createProviderStream(provider, params),
           callbacks: {
             onUserSaved: (message) => writeSse('user_saved', { message }),
             onDelta: (text) => writeSse('delta', { text }),
@@ -376,9 +377,11 @@ function handleChatStream(
 }
 
 function getCapabilities(env: Env, settings: { lastSuccessfulSyncAt: string | null }, pushDeviceCount: number) {
+  const provider = resolveAiProvider(env);
   return {
-    geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
-    geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-helium',
+    geminiConfigured: provider.configured,
+    geminiModel: provider.model,
+    aiProvider: provider.kind,
     leetcodeConfigured: Boolean(env.LEETCODE_SESSION?.trim()),
     pushConfigured: Boolean(env.VAPID_PUBLIC_KEY?.trim() && env.VAPID_PRIVATE_KEY?.trim()),
     vapidPublicKey: env.VAPID_PUBLIC_KEY?.trim() || null,
@@ -629,10 +632,12 @@ export default {
       }
 
       if (url.pathname === '/api/chat' && request.method === 'GET') {
+        const provider = resolveAiProvider(env);
         return jsonResponse({
           messages: await store.listChatMessages(80),
-          geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
-          geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-helium',
+          geminiConfigured: provider.configured,
+          geminiModel: provider.model,
+          aiProvider: provider.kind,
         });
       }
 
@@ -661,13 +666,15 @@ export default {
     const store = new D1CoachStore(env.DB);
     await store.ensureSeeded();
     const now = new Date();
+    const nowIso = now.toISOString();
     const todayKey = getIstDateKey(now);
     const settings = await store.getSettings();
 
     // 1. Every 30-min cron: incremental read-only LeetCode sync
     let didSync = false;
+    let syncResult: SyncResult | null = null;
     if (env.LEETCODE_SESSION?.trim()) {
-      await runSync(store, env, 'incremental');
+      syncResult = await runSync(store, env, 'incremental');
       didSync = true;
     }
 
@@ -677,44 +684,93 @@ export default {
 
     const topics = await store.listTopics();
     const weekPlan = await ensureWeeklyPlan(store, todayKey, { settings, topics });
-    const today = await ensureDailyPlan(store, todayKey, now.toISOString(), {
+    const today = await ensureDailyPlan(store, todayKey, nowIso, {
       skipReconcile: didSync,
       settings,
       weekPlan,
     });
 
+    // Single D1 query covers both deduplication and daily proactive cap (max 4/day).
+    const recentKeys = await store.getRecentNotificationKeys(getIstDayStartIso(todayKey));
+
+    const sendProactive = async (
+      dedupeKey: string,
+      kind: string,
+      msg: ProactiveMessage
+    ) => {
+      const res = await sendWebPushViaFetch(store, getPushEnv(env), {
+        title: msg.title,
+        body: msg.body,
+        url: msg.url,
+        tag: dedupeKey,
+      });
+      await store.appendChatMessage(makeProactiveChatMessage(msg.chatText, msg.mood, nowIso));
+      await store.recordNotificationSent(dedupeKey, kind, res.sent);
+      recentKeys.push(dedupeKey);
+    };
+
+    // 1b. Event-driven proactive check-ins (only outside IST quiet hours)
+    if (syncResult?.ok && !isQuietHoursIst(now)) {
+      if (syncResult.newlyMarkedSolved.length > 0) {
+        const solvedKey = `solved:${todayKey}:${syncResult.newlyMarkedSolved[0]}`;
+        if (canSendProactiveUpdate(recentKeys, solvedKey, todayKey)) {
+          const solvedProbs = await store.getProblemsBySlugs(syncResult.newlyMarkedSolved);
+          const titleBySlug = new Map(solvedProbs.map((p) => [p.slug, p.title]));
+          const solvedTitles = syncResult.newlyMarkedSolved.map((s) => titleBySlug.get(s) ?? s);
+          const msg = composeProactiveMessage({ kind: 'solved', solvedTitles });
+          await sendProactive(solvedKey, 'solved', msg);
+        }
+      }
+
+      if (syncResult.failedAttemptSlugs.length > 0) {
+        const uniqueFailed = Array.from(new Set(syncResult.failedAttemptSlugs));
+        const failedRecords = await store.getSolvedRecordsBySlugs(uniqueFailed);
+        const stuck = failedRecords.find((r) => r.status !== 'solved' && r.failedAttempts >= 2);
+        if (stuck) {
+          const hintKey = `stuck_hint:${todayKey}:${stuck.slug}`;
+          if (canSendProactiveUpdate(recentKeys, hintKey, todayKey)) {
+            const prob = await store.getProblem(stuck.slug);
+            const msg = composeProactiveMessage({
+              kind: 'stuck_hint',
+              title: prob?.title ?? stuck.slug,
+              slug: stuck.slug,
+              pattern: prob?.curatedPattern || prob?.topicTags[0] || null,
+              failedAttempts: stuck.failedAttempts,
+            });
+            await sendProactive(hintKey, 'stuck_hint', msg);
+          }
+        }
+      }
+    }
+
     // 2. Morning reminder
     if (needMorning) {
       const key = buildReminderDedupeKey('morning', todayKey);
-      if (!(await store.hasNotificationBeenSent(key))) {
+      if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const pending = today.filter((a) => a.status === 'pending');
-        const names = pending.map((a) => a.problem?.title ?? a.slug).join(', ');
-        const res = await sendWebPushViaFetch(store, getPushEnv(env), {
-          title: "Today's LeetCode plan",
-          body: pending.length > 0 ? `Today's ${pending.length} problems: ${names}` : "Today's plan is ready.",
-          url: '/?screen=today',
-          tag: key,
+        const msg = composeProactiveMessage({
+          kind: 'morning',
+          topicName: weekPlan.topicName,
+          pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
         });
-        await store.recordNotificationSent(key, 'morning', res.sent);
+        await sendProactive(key, 'morning', msg);
       }
     }
 
     // 3. Evening reminder: only if unsolved (sync already ran above)
     if (needEvening) {
       const key = buildReminderDedupeKey('evening', todayKey);
-      if (!(await store.hasNotificationBeenSent(key))) {
+      if (!recentKeys.includes(key)) {
         const pending = today.filter((a) => a.status === 'pending');
-        if (pending.length > 0) {
-          const names = pending.map((a) => a.problem?.title ?? a.slug).join(', ');
-          const res = await sendWebPushViaFetch(store, getPushEnv(env), {
-            title: `${pending.length} problem(s) left today`,
-            body: `Still unsolved: ${names}`,
-            url: '/?screen=today',
-            tag: key,
+        if (pending.length > 0 && canSendProactiveUpdate(recentKeys, key, todayKey)) {
+          const msg = composeProactiveMessage({
+            kind: 'evening',
+            pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
           });
-          await store.recordNotificationSent(key, 'evening', res.sent);
-        } else {
+          await sendProactive(key, 'evening', msg);
+        } else if (pending.length === 0) {
           await store.recordNotificationSent(key, 'evening_all_done', 0);
+          recentKeys.push(key);
         }
       }
     }
@@ -722,19 +778,18 @@ export default {
     // 4. Sunday summary & next week plan
     if (needSunday) {
       const key = buildReminderDedupeKey('sunday_summary', todayKey);
-      if (!(await store.hasNotificationBeenSent(key))) {
+      if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey, {
           settings,
           topics,
           weekPlan,
         });
-        const res = await sendWebPushViaFetch(store, getPushEnv(env), {
-          title: `Week wrapped · Next: ${nextPlan.topicName}`,
-          body: summary,
-          url: '/?screen=progress',
-          tag: key,
+        const msg = composeProactiveMessage({
+          kind: 'weekly_summary',
+          summary,
+          nextTopicName: nextPlan.topicName,
         });
-        await store.recordNotificationSent(key, 'sunday_summary', res.sent);
+        await sendProactive(key, 'sunday_summary', msg);
       }
     }
   },

@@ -14,7 +14,7 @@ import {
 } from './shared/planner.ts';
 import { resolveTopicSlug } from './shared/seed.ts';
 import { formatIstTimestamp, getIstDateKey, parseHHMM } from './shared/timezone.ts';
-import { getConfiguredModel, isGeminiConfigured, streamCoachReply } from './server/agent.ts';
+import { getActiveAiProvider, getConfiguredModel, isGeminiConfigured, streamCoachReply } from './server/agent.ts';
 import {
   getAuthStatus,
   getEnvPassphrase,
@@ -139,6 +139,7 @@ async function bootstrap() {
       capabilities: {
         geminiConfigured: isGeminiConfigured(),
         geminiModel: getConfiguredModel(),
+        aiProvider: getActiveAiProvider().kind,
         leetcodeConfigured: isLeetCodeConfigured(),
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
@@ -231,6 +232,7 @@ async function bootstrap() {
       capabilities: {
         geminiConfigured: isGeminiConfigured(),
         geminiModel: getConfiguredModel(),
+        aiProvider: getActiveAiProvider().kind,
         leetcodeConfigured: isLeetCodeConfigured(),
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
@@ -339,6 +341,7 @@ async function bootstrap() {
       messages,
       geminiConfigured: isGeminiConfigured(),
       geminiModel: getConfiguredModel(),
+      aiProvider: getActiveAiProvider().kind,
     });
   });
 

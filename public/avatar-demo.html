@@ -1,0 +1,1201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cheerful Buddy Avatar Demo — LeetCode Coach</title>
+    <meta
+      name="description"
+      content="Standalone interactive demo and design plan for the cheerful-buddy study coach avatar."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #f7f8fa;
+        --surface: #ffffff;
+        --surface-muted: #f1f4f8;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-subtle: #64748b;
+        --accent: #0f766e;
+        --accent-soft: #f0fdfa;
+        --amber: #b45309;
+        --blue: #0369a1;
+        --rose: #be123c;
+        --radius: 16px;
+        --radius-sm: 10px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+        margin: 0;
+        text-wrap: balance;
+      }
+
+      .mono {
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .tabular-nums {
+        font-variant-numeric: tabular-nums;
+      }
+
+      header.topbar {
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .topbar-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 16px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+
+      .brand {
+        font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+        font-weight: 700;
+        font-size: 1.05rem;
+        letter-spacing: -0.02em;
+        color: var(--text);
+        text-decoration: none;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .topnav {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+      }
+
+      .topnav a {
+        font-size: 0.875rem;
+        font-weight: 500;
+        color: var(--text-muted);
+        text-decoration: none;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: color 160ms ease;
+      }
+
+      .topnav a:hover {
+        color: var(--text);
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 8px 16px;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        font-family: inherit;
+        color: #ffffff;
+        background: var(--text);
+        border: 1px solid var(--text);
+        border-radius: 8px;
+        text-decoration: none;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: opacity 160ms ease, transform 160ms ease;
+      }
+
+      .btn-primary:hover {
+        opacity: 0.9;
+      }
+
+      .btn-primary:focus-visible,
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      main {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 40px 24px 72px;
+        display: flex;
+        flex-direction: column;
+        gap: 56px;
+      }
+
+      .intro h1 {
+        font-size: clamp(1.85rem, 3.2vw, 2.5rem);
+        letter-spacing: -0.025em;
+        line-height: 1.18;
+        max-width: 720px;
+      }
+
+      .intro p {
+        margin: 12px 0 0;
+        max-width: 65ch;
+        color: var(--text-muted);
+        font-size: 1rem;
+      }
+
+      .meta-line {
+        margin-top: 10px;
+        font-size: 0.8125rem;
+        color: var(--text-subtle);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+
+      /* Character gallery */
+      .section-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 18px;
+        flex-wrap: wrap;
+      }
+
+      .section-head h2 {
+        font-size: 1.35rem;
+        letter-spacing: -0.02em;
+      }
+
+      .section-head span {
+        font-size: 0.85rem;
+        color: var(--text-subtle);
+      }
+
+      .gallery {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 18px;
+      }
+
+      .char-card {
+        appearance: none;
+        text-align: left;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 14px;
+        cursor: pointer;
+        transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        font-family: inherit;
+        color: inherit;
+      }
+
+      .char-card:hover {
+        border-color: #94a3b8;
+        transform: translateY(-2px);
+      }
+
+      .char-card[aria-pressed="true"] {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--accent);
+      }
+
+      .char-media {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        border-radius: 10px;
+        overflow: hidden;
+        background: var(--surface-muted);
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .char-media img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+
+      .char-info h3 {
+        font-size: 0.98rem;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .char-info p {
+        margin: 4px 0 0;
+        font-size: 0.8125rem;
+        color: var(--text-muted);
+        line-height: 1.45;
+      }
+
+      .char-meta {
+        margin-top: 6px;
+        font-size: 0.75rem;
+        color: var(--text-subtle);
+      }
+
+      /* Interactive sandbox split */
+      .sandbox {
+        display: grid;
+        grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.28fr);
+        gap: 24px;
+        align-items: stretch;
+      }
+
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 24px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .stage-center {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 24px 12px 16px;
+      }
+
+      .avatar-frame {
+        width: 210px;
+        height: 210px;
+        border-radius: 28px;
+        overflow: hidden;
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1), border-color 200ms ease;
+      }
+
+      .avatar-frame img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+
+      .avatar-frame[data-mood="morning"] {
+        transform: translateY(-3px) rotate(-1deg);
+        border-color: var(--blue);
+      }
+
+      .avatar-frame[data-mood="solved"] {
+        animation: buddy-cheer 700ms cubic-bezier(0.16, 1, 0.3, 1) 1;
+        border-color: var(--accent);
+      }
+
+      .avatar-frame[data-mood="stuck"] {
+        transform: rotate(2.2deg);
+        border-color: var(--amber);
+      }
+
+      .avatar-frame[data-mood="weekly"] {
+        transform: translateY(-2px);
+        border-color: #334155;
+      }
+
+      .avatar-frame[data-mood="thinking"] {
+        animation: buddy-think 1600ms ease-in-out infinite;
+        border-color: #64748b;
+      }
+
+      @keyframes buddy-cheer {
+        0% { transform: translateY(0) scale(1); }
+        35% { transform: translateY(-10px) scale(1.03); }
+        65% { transform: translateY(-2px) scale(0.99); }
+        100% { transform: translateY(0) scale(1); }
+      }
+
+      @keyframes buddy-think {
+        0%, 100% { transform: translateY(0) scale(1); }
+        50% { transform: translateY(-4px) scale(1.015); }
+      }
+
+      @keyframes kibo-blink {
+        0%, 92%, 100% { transform: scaleY(1); }
+        95% { transform: scaleY(0.12); }
+      }
+
+      .kibo-eyes {
+        transform-origin: center;
+        transform-box: fill-box;
+        animation: kibo-blink 4.2s ease-in-out infinite;
+      }
+
+      .mood-label {
+        margin-top: 16px;
+        font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+        font-weight: 600;
+        font-size: 1rem;
+      }
+
+      .mood-caption {
+        margin-top: 4px;
+        font-size: 0.85rem;
+        color: var(--text-muted);
+        max-width: 34ch;
+      }
+
+      .mood-controls {
+        margin-top: 20px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        justify-content: center;
+      }
+
+      .seg-btn {
+        appearance: none;
+        background: var(--surface-muted);
+        color: var(--text-muted);
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 7px 12px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+      }
+
+      .seg-btn:hover {
+        color: var(--text);
+      }
+
+      .seg-btn[aria-pressed="true"] {
+        background: var(--text);
+        color: #ffffff;
+      }
+
+      /* Unified chat preview */
+      .chat-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 14px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .chat-header-title {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .chat-mini-avatar {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        overflow: hidden;
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .chat-mini-avatar img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+
+      .chat-header h3 {
+        font-size: 0.95rem;
+      }
+
+      .chat-header p {
+        margin: 0;
+        font-size: 0.75rem;
+        color: var(--text-subtle);
+      }
+
+      .chat-thread {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 18px 0;
+        min-height: 290px;
+        max-height: 380px;
+        overflow-y: auto;
+      }
+
+      .msg {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-width: 86%;
+      }
+
+      .msg.user {
+        align-self: flex-end;
+        align-items: flex-end;
+      }
+
+      .msg.buddy {
+        align-self: flex-start;
+        align-items: flex-start;
+      }
+
+      .msg-meta {
+        font-size: 0.72rem;
+        color: var(--text-subtle);
+      }
+
+      .msg-bubble {
+        padding: 10px 14px;
+        border-radius: 12px;
+        font-size: 0.875rem;
+        line-height: 1.5;
+      }
+
+      .msg.user .msg-bubble {
+        background: var(--text);
+        color: #ffffff;
+      }
+
+      .msg.buddy .msg-bubble {
+        background: var(--surface-muted);
+        color: var(--text);
+      }
+
+      .chat-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 12px;
+        flex-wrap: wrap;
+      }
+
+      .btn-secondary {
+        appearance: none;
+        background: var(--surface);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 14px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition: border-color 150ms ease, background 150ms ease;
+      }
+
+      .btn-secondary:hover {
+        border-color: #94a3b8;
+        background: var(--surface-muted);
+      }
+
+      .chat-form {
+        display: flex;
+        gap: 8px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border);
+      }
+
+      .chat-form input {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 9px 12px;
+        font-size: 0.875rem;
+        font-family: inherit;
+        background: var(--bg);
+        color: var(--text);
+      }
+
+      /* Outreach cadence */
+      .cadence-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 16px;
+      }
+
+      .cadence-item {
+        padding-top: 14px;
+        border-top: 1px solid var(--border);
+      }
+
+      .cadence-time {
+        font-size: 0.78rem;
+        color: var(--accent);
+        font-weight: 500;
+      }
+
+      .cadence-item h3 {
+        margin-top: 6px;
+        font-size: 0.95rem;
+      }
+
+      .cadence-item p {
+        margin: 6px 0 0;
+        font-size: 0.84rem;
+        color: var(--text-muted);
+      }
+
+      /* Blueprint table */
+      .plan-list {
+        border-top: 1px solid var(--border);
+      }
+
+      .plan-row {
+        display: grid;
+        grid-template-columns: 220px minmax(0, 1fr);
+        gap: 24px;
+        padding: 18px 0;
+        border-bottom: 1px solid var(--border);
+        align-items: start;
+      }
+
+      .plan-row h3 {
+        font-size: 0.95rem;
+        font-weight: 600;
+      }
+
+      .plan-row p {
+        margin: 0;
+        font-size: 0.9rem;
+        color: var(--text-muted);
+        max-width: 72ch;
+      }
+
+      .fallback-art {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+        font-weight: 700;
+        font-size: 2rem;
+        color: var(--text-muted);
+        background: linear-gradient(135deg, #e2e8f0, #f8fafc);
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 24px;
+        text-align: center;
+        font-size: 0.8125rem;
+        color: var(--text-subtle);
+      }
+
+      @media (max-width: 980px) {
+        .gallery,
+        .cadence-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .sandbox {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 640px) {
+        .topnav {
+          display: none;
+        }
+        .gallery,
+        .cadence-grid {
+          grid-template-columns: 1fr;
+        }
+        .plan-row {
+          grid-template-columns: 1fr;
+          gap: 6px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a href="/avatar-demo.html" class="brand">LeetCode Coach Studio</a>
+        <nav class="topnav" aria-label="Sections">
+          <a href="#characters">Characters</a>
+          <a href="#playground">Mood Playground</a>
+          <a href="#cadence">Daily Budget</a>
+          <a href="#blueprint">Build Plan</a>
+        </nav>
+        <a href="/" class="btn-primary">Back to App</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="intro">
+        <h1>Cheerful Buddy Avatar Concepts &amp; Plan</h1>
+        <p>
+          A separate sandbox to test character directions, mood reactions, step-by-step DSA hints,
+          and how one unified chat can carry both your questions and short proactive updates —
+          without touching the main app UI.
+        </p>
+        <div class="meta-line">
+          <span>Tone: cheerful buddy</span>
+          <span aria-hidden="true">·</span>
+          <span>Chat: unified timeline</span>
+          <span aria-hidden="true">·</span>
+          <span>Outreach: max 3–4/day</span>
+          <span aria-hidden="true">·</span>
+          <span>Brain: Gemini free tier default</span>
+        </div>
+      </section>
+
+      <section id="characters">
+        <div class="section-head">
+          <h2>01. Four Visual Directions</h2>
+          <span>Pick one below to preview it in the interactive chat stage</span>
+        </div>
+        <div class="gallery" id="character-gallery"></div>
+      </section>
+
+      <section id="playground">
+        <div class="section-head">
+          <h2>02. Live Mood &amp; Unified Chat Demo</h2>
+          <span>Kibo animates live in SVG; portrait concepts react with subtle motion cues</span>
+        </div>
+        <div class="sandbox">
+          <div class="panel">
+            <div class="stage-center">
+              <div class="avatar-frame" id="stage-avatar" data-mood="idle"></div>
+              <div class="mood-label" id="stage-mood-label">Idle · Ready</div>
+              <div class="mood-caption" id="stage-mood-caption">
+                Calm presence waiting for your next question or accepted submission.
+              </div>
+              <div class="mood-controls" id="mood-controls" role="group" aria-label="Avatar mood"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="chat-header">
+              <div class="chat-header-title">
+                <div class="chat-mini-avatar" id="mini-avatar"></div>
+                <div>
+                  <h3 id="chat-buddy-name">Byte</h3>
+                  <p id="chat-buddy-sub">Cheerful buddy · Gemini free tier default</p>
+                </div>
+              </div>
+              <button type="button" class="btn-secondary" id="reset-chat-btn">Reset Thread</button>
+            </div>
+
+            <div class="chat-thread" id="chat-thread" aria-live="polite"></div>
+
+            <div class="chat-actions" id="hint-actions"></div>
+
+            <form class="chat-form" id="chat-form">
+              <input
+                type="text"
+                id="chat-input"
+                placeholder="Ask for a hint or try 'swap problem'..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn-primary">Send</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section id="cadence">
+        <div class="section-head">
+          <h2>03. Reaching Out Budget (Max 3–4 Touches a Day)</h2>
+          <span>Every proactive ping lands in the same chat thread with quiet-hours protection</span>
+        </div>
+        <div class="cadence-grid">
+          <div class="cadence-item">
+            <div class="cadence-time mono">08:00 IST · Always works</div>
+            <h3>Morning plan</h3>
+            <p>Short greeting with today's 2–3 unsolved problems and any due revision.</p>
+          </div>
+          <div class="cadence-item">
+            <div class="cadence-time mono">On sync · Event</div>
+            <h3>Noticing a solve</h3>
+            <p>One cheerful line when LeetCode sync sees a new Accepted submission.</p>
+          </div>
+          <div class="cadence-item">
+            <div class="cadence-time mono">After 2+ fails · Optional</div>
+            <h3>Hint offer when stuck</h3>
+            <p>Checks in gently with Hint 1 only — never spoils the full solution.</p>
+          </div>
+          <div class="cadence-item">
+            <div class="cadence-time mono">Sun 19:00 IST · Weekly</div>
+            <h3>Weekly review</h3>
+            <p>2-line recap of what clicked, weakest pattern to revisit, and next week's topic.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="blueprint">
+        <div class="section-head">
+          <h2>04. How to Plan the Avatar System</h2>
+          <span>Simple, swappable pieces that fit your existing Cloudflare Worker + D1 setup</span>
+        </div>
+        <div class="plan-list">
+          <div class="plan-row">
+            <h3>Character State Machine</h3>
+            <p>
+              Keep just 5–6 states: <strong>idle</strong>, <strong>morning</strong>,
+              <strong>solved</strong>, <strong>stuck</strong>, <strong>weekly</strong>, and
+              <strong>thinking</strong>. Start with either one square portrait per state (5 small
+              WebP images) or one layered SVG/Rive mascot driven by a single
+              <span class="mono">mood</span> prop.
+            </p>
+          </div>
+          <div class="plan-row">
+            <h3>Unified Chat Model</h3>
+            <p>
+              Store user messages, coach replies, and proactive updates in the same
+              <span class="mono">chat_messages</span> table. Add two tiny columns:
+              <span class="mono">origin</span> (<span class="mono">user | coach | proactive</span>)
+              and <span class="mono">mood</span>, so each bubble can subtly reflect what triggered it.
+            </p>
+          </div>
+          <div class="plan-row">
+            <h3>One-Step Hint Ladder</h3>
+            <p>
+              Add a short system rule for DSA help: always answer with Hint 1 (one tiny
+              observation) and stop. Only reveal Hint 2 (pattern name), Hint 3 (step outline), or
+              code when you ask for the next step. Track struggle counts per pattern from
+              <span class="mono">solved_records.failed_attempts</span> and
+              <span class="mono">revision_queue</span>.
+            </p>
+          </div>
+          <div class="plan-row">
+            <h3>Proactive Cap &amp; Quiet Hours</h3>
+            <p>
+              Reuse your existing <span class="mono">notification_log</span> dedupe table with a
+              daily cap of 3–4 proactive messages and quiet hours (22:00–07:30 IST). Skip a hint
+              ping if you already chatted in the last 30 minutes.
+            </p>
+          </div>
+          <div class="plan-row">
+            <h3>Swappable Server Brain</h3>
+            <p>
+              Wrap the model call behind a tiny <span class="mono">LLMProvider</span> interface on
+              the server (default: Gemini free tier via <span class="mono">GEMINI_MODEL</span>).
+              Switching <span class="mono">AI_PROVIDER</span> in server secrets swaps the chat brain
+              without touching morning plans, sync, or reminders.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      Standalone demo page (<span class="mono">/avatar-demo.html</span>) · Main app UI is unchanged
+      until you pick your character.
+    </footer>
+
+    <script>
+      const CHARACTERS = [
+        {
+          id: 'byte',
+          name: 'Byte',
+          style: 'Ceramic deskbot',
+          desc: 'Warm matte desk companion with smiling LED eyes and muted teal ear dials.',
+          meta: 'Best for: clean industrial toy vibe',
+          type: 'image',
+          src: '/src/assets/images/avatar_buddy_deskbot_1797845860703.jpg',
+        },
+        {
+          id: 'pip',
+          name: 'Pip',
+          style: 'Editorial fox',
+          desc: 'Friendly flat-vector study buddy in round glasses and a slate-teal sweater.',
+          meta: 'Best for: cozy indie app personality',
+          type: 'image',
+          src: '/src/assets/images/avatar_buddy_fox_1797845861787.jpg',
+        },
+        {
+          id: 'luma',
+          name: 'Luma',
+          style: 'Paper-craft owl',
+          desc: 'Tactile Scandinavian layered cutout mascot carrying a tiny open notebook.',
+          meta: 'Best for: storybook mentor feel',
+          type: 'image',
+          src: '/src/assets/images/avatar_buddy_owl_1797845862399.jpg',
+        },
+        {
+          id: 'kibo',
+          name: 'Kibo',
+          style: 'Live SVG buddy',
+          desc: 'Ultra-light vector buddy whose eyes, brows, and mouth morph for every mood.',
+          meta: 'Best for: real-time reactions (~2 KB)',
+          type: 'svg',
+        },
+      ];
+
+      const MOODS = [
+        {
+          id: 'idle',
+          label: 'Idle',
+          title: 'Idle · Ready',
+          caption: 'Calm presence waiting for your next question or accepted submission.',
+          bubbleMeta: 'Proactive update · Just now',
+          bubbleText: "Hey! Whenever you're ready, we can walk through today's Strings set one small hint at a time.",
+        },
+        {
+          id: 'morning',
+          label: 'Morning',
+          title: 'Morning Plan · 08:00 IST',
+          caption: 'Short friendly kickoff with today’s 2–3 unsolved problems and any due revision.',
+          bubbleMeta: 'Morning plan · 08:00 IST',
+          bubbleText:
+            'Good morning! Today has 3 quick picks: Valid Anagram (revision), Longest Substring Without Repeating Characters, and Group Anagrams. Start with the easy warm-up?',
+        },
+        {
+          id: 'solved',
+          label: 'Solved',
+          title: 'Solved! · New AC Detected',
+          caption: 'One short celebratory note when LeetCode sync catches a new accepted run.',
+          bubbleMeta: 'Sync update · 11:24 IST',
+          bubbleText:
+            'Nice — Valid Anagram just turned green on LeetCode! That clears today’s warm-up. Ready for the sliding window one next?',
+        },
+        {
+          id: 'stuck',
+          label: 'Hint · Stuck',
+          title: 'Stuck · Offering Hint 1',
+          caption: 'Triggers gently after 2+ failed attempts and remembers which pattern tripped you up.',
+          bubbleMeta: 'Hint offer · Remembered: Sliding Window',
+          bubbleText:
+            'Saw two Wrong Answers on Longest Substring. Want a tiny nudge? Hint 1: keep track of the characters inside your current stretch instead of re-checking from scratch.',
+          hints: [
+            'Hint 2 (pattern cue): Since the substring has to be contiguous, try a two-pointer sliding window with a Set or last-seen index map.',
+            'Hint 3 (step outline): Move right forward each step. When you hit a duplicate, jump left just past its previous index and update your best length.',
+            'Tip: I saved Sliding Window to your watch list so it resurfaces lightly in your +3 day review.',
+          ],
+        },
+        {
+          id: 'weekly',
+          label: 'Weekly',
+          title: 'Weekly Review · Sun 19:00 IST',
+          caption: 'Compact wrap-up highlighting wins, weak patterns, and next week’s focus topic.',
+          bubbleMeta: 'Weekly review · Sunday 19:00 IST',
+          bubbleText:
+            'Solid week: 11/14 solved and a 5-day streak. Sliding Window took a couple extra tries, so I scheduled 2 quick revisits. Next week: Stack.',
+        },
+        {
+          id: 'thinking',
+          label: 'Thinking',
+          title: 'Thinking · Streaming Reply',
+          caption: 'Gentle idle float while Gemini (or your swapped server provider) writes a response.',
+          bubbleMeta: 'Thinking · Gemini free tier default',
+          bubbleText: 'Checking your recent attempts and building just one clear next step...',
+        },
+      ];
+
+      let activeChar = CHARACTERS[3]; // Start on Kibo so live SVG expressions shine immediately
+      let activeMood = MOODS[0];
+      let hintIndex = 0;
+
+      function renderKiboSvg(moodId, size = 180) {
+        const bg = {
+          idle: '#eef2f6',
+          morning: '#e0f2fe',
+          solved: '#dcfce7',
+          stuck: '#fef3c7',
+          weekly: '#e2e8f0',
+          thinking: '#f1f5f9',
+        }[moodId] || '#eef2f6';
+
+        const cheek = moodId === 'solved' ? '#fb923c' : '#f4a28c';
+
+        let eyes = '';
+        let brows = '';
+        let mouth = '';
+        let prop = '';
+
+        if (moodId === 'solved') {
+          eyes =
+            '<path d="M56 76 Q66 64 76 76" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>' +
+            '<path d="M104 76 Q114 64 124 76" fill="none" stroke="#0f172a" stroke-width="5.5" stroke-linecap="round"/>';
+          mouth = '<path d="M72 98 Q90 116 108 98" fill="none" stroke="#0f172a" stroke-width="5" stroke-linecap="round"/>';
+          prop =
+            '<path d="M138 34 L141 43 L150 46 L141 49 L138 58 L135 49 L126 46 L135 43 Z" fill="#0f766e"/>' +
+            '<circle cx="42" cy="44" r="4.5" fill="#d97706"/>';
+        } else if (moodId === 'stuck') {
+          eyes =
+            '<circle cx="66" cy="76" r="6" fill="#0f172a"/>' +
+            '<circle cx="114" cy="74" r="7" fill="#0f172a"/>' +
+            '<circle cx="116" cy="71" r="2.2" fill="#ffffff"/>';
+          brows =
+            '<path d="M55 62 Q66 58 76 62" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>' +
+            '<path d="M104 59 Q114 53 125 60" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>';
+          mouth = '<path d="M77 103 Q90 98 103 103" fill="none" stroke="#0f172a" stroke-width="4.5" stroke-linecap="round"/>';
+          prop =
+            '<circle cx="141" cy="44" r="10" fill="#fde68a" stroke="#b45309" stroke-width="2.5"/>' +
+            '<rect x="137" y="53" width="8" height="5" rx="2" fill="#b45309"/>';
+        } else if (moodId === 'morning') {
+          eyes =
+            '<circle cx="66" cy="76" r="6.5" fill="#0f172a"/>' +
+            '<circle cx="114" cy="76" r="6.5" fill="#0f172a"/>' +
+            '<circle cx="68" cy="73" r="2.2" fill="#ffffff"/>' +
+            '<circle cx="116" cy="73" r="2.2" fill="#ffffff"/>';
+          mouth = '<path d="M75 99 Q90 112 105 99" fill="none" stroke="#0f172a" stroke-width="4.8" stroke-linecap="round"/>';
+          prop =
+            '<circle cx="142" cy="42" r="9" fill="#f59e0b"/>' +
+            '<path d="M142 26 V22 M156 42 H160 M152 32 L155 29 M132 32 L129 29" stroke="#d97706" stroke-width="3" stroke-linecap="round"/>';
+        } else if (moodId === 'thinking') {
+          eyes =
+            '<circle cx="71" cy="72" r="6" fill="#0f172a"/>' +
+            '<circle cx="119" cy="72" r="6" fill="#0f172a"/>' +
+            '<circle cx="73" cy="69" r="2" fill="#ffffff"/>' +
+            '<circle cx="121" cy="69" r="2" fill="#ffffff"/>';
+          mouth = '<circle cx="94" cy="103" r="5" fill="#0f172a"/>';
+          prop =
+            '<circle cx="136" cy="48" r="3.5" fill="#64748b"/>' +
+            '<circle cx="146" cy="39" r="5" fill="#64748b"/>';
+        } else if (moodId === 'weekly') {
+          eyes =
+            '<circle cx="66" cy="77" r="6" fill="#0f172a"/>' +
+            '<circle cx="114" cy="77" r="6" fill="#0f172a"/>' +
+            '<circle cx="68" cy="74" r="2" fill="#ffffff"/>' +
+            '<circle cx="116" cy="74" r="2" fill="#ffffff"/>';
+          mouth = '<path d="M76 100 Q90 109 104 100" fill="none" stroke="#0f172a" stroke-width="4.5" stroke-linecap="round"/>';
+          prop =
+            '<rect x="128" y="34" width="24" height="20" rx="4" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>' +
+            '<path d="M134 48 V43 M140 48 V39 M146 48 V41" stroke="#0f766e" stroke-width="2.5" stroke-linecap="round"/>';
+        } else {
+          eyes =
+            '<circle cx="66" cy="76" r="6.5" fill="#0f172a"/>' +
+            '<circle cx="114" cy="76" r="6.5" fill="#0f172a"/>' +
+            '<circle cx="68" cy="73.5" r="2.2" fill="#ffffff"/>' +
+            '<circle cx="116" cy="73.5" r="2.2" fill="#ffffff"/>';
+          mouth = '<path d="M77 99 Q90 109 103 99" fill="none" stroke="#0f172a" stroke-width="4.5" stroke-linecap="round"/>';
+        }
+
+        return `
+          <svg viewBox="0 0 180 180" width="${size}" height="${size}" aria-hidden="true">
+            <rect width="180" height="180" fill="${bg}"/>
+            <path d="M90 36 V24" stroke="#0f766e" stroke-width="5" stroke-linecap="round"/>
+            <circle cx="90" cy="21" r="6" fill="#0f766e"/>
+            <rect x="34" y="42" width="112" height="92" rx="34" fill="#ffffff" stroke="#0f172a" stroke-width="4"/>
+            <rect x="26" y="76" width="10" height="24" rx="5" fill="#0f766e"/>
+            <rect x="144" y="76" width="10" height="24" rx="5" fill="#0f766e"/>
+            <g class="kibo-eyes">${eyes}</g>
+            ${brows}
+            <circle cx="52" cy="92" r="6" fill="${cheek}" opacity="0.45"/>
+            <circle cx="128" cy="92" r="6" fill="${cheek}" opacity="0.45"/>
+            ${mouth}
+            <path d="M56 134 C56 122 124 122 124 134 V156 H56 Z" fill="#0f766e" opacity="0.16"/>
+            <rect x="64" y="138" width="52" height="14" rx="7" fill="#0f172a" opacity="0.08"/>
+            ${prop}
+          </svg>
+        `;
+      }
+
+      function renderCharVisual(char, moodId, size) {
+        if (char.type === 'svg') {
+          return renderKiboSvg(moodId, size);
+        }
+        return `<img src="${char.src}" alt="${char.name}, ${char.style} study buddy avatar" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;fallback-art&quot;>${char.name[0]}</div>'" />`;
+      }
+
+      function renderGallery() {
+        const container = document.getElementById('character-gallery');
+        container.innerHTML = '';
+        CHARACTERS.forEach((char) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'char-card';
+          btn.setAttribute('aria-pressed', String(char.id === activeChar.id));
+          btn.innerHTML = `
+            <div class="char-media">${renderCharVisual(char, 'idle', 240)}</div>
+            <div class="char-info">
+              <h3>${char.name} · ${char.style}</h3>
+              <p>${char.desc}</p>
+              <div class="char-meta">${char.meta}</div>
+            </div>
+          `;
+          btn.addEventListener('click', () => {
+            activeChar = char;
+            renderAll();
+          });
+          container.appendChild(btn);
+        });
+      }
+
+      function renderMoodControls() {
+        const container = document.getElementById('mood-controls');
+        container.innerHTML = '';
+        MOODS.forEach((mood) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'seg-btn';
+          btn.textContent = mood.label;
+          btn.setAttribute('aria-pressed', String(mood.id === activeMood.id));
+          btn.addEventListener('click', () => {
+            activeMood = mood;
+            hintIndex = 0;
+            renderStage();
+            renderChatForMood();
+            renderMoodControls();
+          });
+          container.appendChild(btn);
+        });
+      }
+
+      function renderStage() {
+        const frame = document.getElementById('stage-avatar');
+        frame.setAttribute('data-mood', activeMood.id);
+        frame.innerHTML = renderCharVisual(activeChar, activeMood.id, 210);
+        document.getElementById('stage-mood-label').textContent = `${activeChar.name} · ${activeMood.title}`;
+        document.getElementById('stage-mood-caption').textContent = activeMood.caption;
+        document.getElementById('mini-avatar').innerHTML = renderCharVisual(activeChar, activeMood.id, 36);
+        document.getElementById('chat-buddy-name').textContent = activeChar.name;
+      }
+
+      function appendMessage(role, meta, text) {
+        const thread = document.getElementById('chat-thread');
+        const msg = document.createElement('div');
+        msg.className = `msg ${role}`;
+        const metaEl = document.createElement('div');
+        metaEl.className = 'msg-meta';
+        metaEl.textContent = meta;
+        const bubble = document.createElement('div');
+        bubble.className = 'msg-bubble';
+        bubble.textContent = text;
+        msg.appendChild(metaEl);
+        msg.appendChild(bubble);
+        thread.appendChild(msg);
+        thread.scrollTop = thread.scrollHeight;
+      }
+
+      function renderHintActions() {
+        const actions = document.getElementById('hint-actions');
+        actions.innerHTML = '';
+        if (activeMood.id === 'stuck' && activeMood.hints && hintIndex < activeMood.hints.length) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-secondary';
+          btn.textContent =
+            hintIndex < 2 ? `Show Hint ${hintIndex + 2}` : 'Save Pattern Note';
+          btn.addEventListener('click', () => {
+            appendMessage('user', 'You', hintIndex < 2 ? 'Next hint please' : 'Got it, remind me later');
+            appendMessage('buddy', `${activeChar.name} · Step-by-step`, activeMood.hints[hintIndex]);
+            hintIndex++;
+            renderHintActions();
+          });
+          actions.appendChild(btn);
+        }
+      }
+
+      function renderChatForMood() {
+        const thread = document.getElementById('chat-thread');
+        thread.innerHTML = '';
+        appendMessage('buddy', `${activeChar.name} · ${activeMood.bubbleMeta}`, activeMood.bubbleText);
+        if (activeMood.id === 'morning') {
+          appendMessage('user', 'You · 08:06 IST', 'Swap the hard one for something easier today?');
+          appendMessage(
+            'buddy',
+            `${activeChar.name} · Updated Today`,
+            'Done! Swapped Longest Substring for Reverse Words in a String. Kept Valid Anagram since it’s due for review.'
+          );
+        }
+        renderHintActions();
+      }
+
+      function renderAll() {
+        renderGallery();
+        renderStage();
+        renderMoodControls();
+        renderChatForMood();
+      }
+
+      document.getElementById('reset-chat-btn').addEventListener('click', () => {
+        hintIndex = 0;
+        renderChatForMood();
+      });
+
+      document.getElementById('chat-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const input = document.getElementById('chat-input');
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = '';
+        appendMessage('user', 'You · Demo', text);
+
+        const lower = text.toLowerCase();
+        if (lower.includes('hint') || lower.includes('stuck')) {
+          activeMood = MOODS.find((m) => m.id === 'stuck');
+          hintIndex = 0;
+          renderStage();
+          renderMoodControls();
+          appendMessage(
+            'buddy',
+            `${activeChar.name} · Hint 1`,
+            'Try shrinking the window from the left the moment a duplicate shows up — no need to restart from zero.'
+          );
+          renderHintActions();
+        } else if (lower.includes('solve') || lower.includes('ac') || lower.includes('done')) {
+          activeMood = MOODS.find((m) => m.id === 'solved');
+          renderStage();
+          renderMoodControls();
+          appendMessage('buddy', `${activeChar.name} · Cheer`, 'Awesome work! Want to peek at the next pick or call it a day?');
+          renderHintActions();
+        } else {
+          appendMessage(
+            'buddy',
+            `${activeChar.name} · Demo reply`,
+            'In the real app this goes through your server LLM provider (Gemini free tier by default) and keeps replies short like this.'
+          );
+        }
+      });
+
+      renderAll();
+    </script>
+  </body>
+</html>

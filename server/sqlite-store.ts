@@ -131,6 +131,14 @@ export class SqliteCoachStore implements CoachStore {
     const migrationPath = path.resolve(process.cwd(), 'migrations', '0001_init.sql');
     const sql = fs.readFileSync(migrationPath, 'utf-8');
     this.db.exec(sql);
+    const cols = this.db.prepare('PRAGMA table_info(chat_messages)').all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has('origin')) {
+      this.db.exec("ALTER TABLE chat_messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'assistant'");
+    }
+    if (!colNames.has('mood')) {
+      this.db.exec('ALTER TABLE chat_messages ADD COLUMN mood TEXT');
+    }
   }
 
   private runInTransaction(fn: () => void): void {
@@ -677,6 +685,8 @@ export class SqliteCoachStore implements CoachStore {
       content: String(r.content),
       toolEvents: parseJsonArray(r.tool_events),
       changedEntities: parseJsonArray<string>(r.changed_entities),
+      origin: (r.origin ? String(r.origin) : r.role === 'user' ? 'user' : 'assistant') as ChatMessage['origin'],
+      mood: r.mood ? (String(r.mood) as ChatMessage['mood']) : null,
       createdAt: String(r.created_at),
     }));
   }
@@ -684,8 +694,8 @@ export class SqliteCoachStore implements CoachStore {
   async appendChatMessage(msg: ChatMessage): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO chat_messages (id, role, content, tool_events, changed_entities, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO chat_messages (id, role, content, tool_events, changed_entities, origin, mood, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         msg.id,
@@ -693,6 +703,8 @@ export class SqliteCoachStore implements CoachStore {
         msg.content,
         JSON.stringify(msg.toolEvents),
         JSON.stringify(msg.changedEntities),
+        msg.origin ?? (msg.role === 'user' ? 'user' : 'assistant'),
+        msg.mood ?? null,
         msg.createdAt
       );
   }
@@ -824,6 +836,13 @@ export class SqliteCoachStore implements CoachStore {
       .prepare('SELECT dedupe_key FROM notification_log WHERE dedupe_key = ?')
       .get(dedupeKey);
     return Boolean(row);
+  }
+
+  async getRecentNotificationKeys(sinceIso: string): Promise<string[]> {
+    const rows = this.db
+      .prepare('SELECT dedupe_key FROM notification_log WHERE sent_at >= ?')
+      .all(sinceIso) as Array<Record<string, unknown>>;
+    return rows.map((r) => String(r.dedupe_key));
   }
 
   async recordNotificationSent(

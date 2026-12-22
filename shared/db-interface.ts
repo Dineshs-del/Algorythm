@@ -76,8 +76,9 @@ export interface CoachStore {
   updateSyncLog(entry: SyncLogEntry): Promise<void>;
   listSyncLogs(limit?: number): Promise<SyncLogEntry[]>;
 
-  // Notification deduplication
+  // Notification deduplication & daily proactive cap
   hasNotificationBeenSent(dedupeKey: string): Promise<boolean>;
+  getRecentNotificationKeys(sinceIso: string): Promise<string[]>;
   recordNotificationSent(dedupeKey: string, kind: string, recipientCount: number): Promise<void>;
 
   // Auth & sessions

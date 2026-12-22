@@ -1,30 +1,30 @@
-import { GoogleGenAI } from '@google/genai';
 import type { Response } from 'express';
-import {
-  formatAgentError,
-  runCoachAgentTurn,
-  type StreamEventLike,
-} from '../shared/agent-runner.ts';
+import { formatAgentError, runCoachAgentTurn } from '../shared/agent-runner.ts';
 import type { CoachStore } from '../shared/db-interface.ts';
+import {
+  createProviderStream,
+  resolveAiProvider,
+  type ResolvedAiProvider,
+} from '../shared/llm-provider.ts';
 import type { SyncResult } from '../shared/types.ts';
 
+export function getActiveAiProvider(): ResolvedAiProvider {
+  return resolveAiProvider({
+    AI_PROVIDER: process.env.AI_PROVIDER,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GEMINI_MODEL: process.env.GEMINI_MODEL,
+    AI_API_KEY: process.env.AI_API_KEY,
+    AI_BASE_URL: process.env.AI_BASE_URL,
+    AI_MODEL: process.env.AI_MODEL,
+  });
+}
+
 export function getConfiguredModel(): string {
-  return process.env.GEMINI_MODEL?.trim() || 'gemini-helium';
+  return getActiveAiProvider().model;
 }
 
 export function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY?.trim());
-}
-
-function createAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured. Planning, sync, and reminders still work normally.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return getActiveAiProvider().configured;
 }
 
 function writeSse(res: Response, event: string, data: unknown): void {
@@ -44,38 +44,24 @@ export async function streamCoachReply(
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  if (!isGeminiConfigured()) {
-    writeSse(
-      res,
-      'error',
-      {
-        message:
-          'Gemini is not configured right now (missing GEMINI_API_KEY). Today, Progress, Settings, and LeetCode sync keep working without it.',
-      }
-    );
+  const provider = getActiveAiProvider();
+  if (!provider.configured) {
+    writeSse(res, 'error', {
+      message:
+        provider.kind === 'none'
+          ? 'AI chat is turned off (AI_PROVIDER=none). Sync, planning, proactive check-ins, and reminders still work normally.'
+          : 'No AI model key is configured right now. Sync, planning, proactive check-ins, and reminders keep working without it.',
+    });
     res.end();
     return;
   }
-
-  const ai = createAiClient();
-  const model = getConfiguredModel();
 
   try {
     await runCoachAgentTurn({
       store,
       runSync,
       userMessage,
-      createStream: async ({ input, systemInstruction, tools }) => {
-        const stream = await ai.interactions.create({
-          model,
-          input: input as never,
-          system_instruction: systemInstruction,
-          tools: tools as never,
-          stream: true,
-          store: false,
-        });
-        return stream as unknown as AsyncIterable<StreamEventLike>;
-      },
+      createStream: (params) => createProviderStream(provider, params),
       callbacks: {
         onUserSaved: (message) => writeSse(res, 'user_saved', { message }),
         onDelta: (text) => writeSse(res, 'delta', { text }),

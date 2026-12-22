@@ -4,6 +4,13 @@ import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { test } from 'node:test';
 import {
+  ALGORYTHM_PROACTIVE_DAILY_CAP,
+  buildPatternStruggleSummary,
+  canSendProactiveUpdate,
+  composeProactiveMessage,
+  isQuietHoursIst,
+} from '../shared/algorythm.ts';
+import {
   consumeInteractionStream,
   runCoachAgentTurn,
   type StreamEventLike,
@@ -13,6 +20,7 @@ import {
   runFullImportBatchCore,
   runIncrementalSyncCore,
 } from '../shared/leetcode-core.ts';
+import { resolveAiProvider } from '../shared/llm-provider.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -450,6 +458,8 @@ function createCountingD1(): CountingD1 {
   const sqlite = new DatabaseSync(':memory:');
   const schema = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0001_init.sql'), 'utf-8');
   sqlite.exec(schema);
+  const schema2 = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0002_algorythm_chat.sql'), 'utf-8');
+  sqlite.exec(schema2);
   let queryCount = 0;
 
   const makeStmt = (sql: string, params: SQLInputValue[] = []) => {
@@ -794,9 +804,116 @@ test('D1 free-plan query budgets and sync invariants', async () => {
     const qChatSync = db.getQueryCount();
     console.log(`[D1 query count] Chat turn calling sync_now (40 subs re-sync): ${qChatSync}`);
     assert.ok(qChatSync <= 45, `Expected <= 45 queries, got ${qChatSync}`);
+
+    // Verify scheduled() posted proactive messages into unified chat_messages
+    const chatAfterCron = await store.listChatMessages(20);
+    assert.ok(
+      chatAfterCron.some((m) => m.origin === 'proactive' && m.mood === 'waiting'),
+      'Morning proactive message should be saved in unified chat'
+    );
   } finally {
     globalThis.fetch = realFetch;
     db.close();
   }
 });
 
+test('Algorythm pattern memory, proactive cap, quiet hours, and swappable AI providers', async () => {
+  // 1. Pattern struggle memory
+  const store = await makeTestStore();
+  const problems = await store.listProblems();
+  const summary = buildPatternStruggleSummary(
+    problems,
+    [
+      {
+        slug: 'valid-anagram',
+        status: 'attempted',
+        firstAcceptedAt: null,
+        lastAcceptedAt: null,
+        failedAttempts: 3,
+        lastFailedAt: '2026-12-21T10:00:00.000Z',
+        updatedAt: '2026-12-21T10:00:00.000Z',
+      },
+    ],
+    [
+      {
+        id: 'rev_1',
+        slug: 'valid-anagram',
+        stage: 1,
+        dueDate: '2026-12-24',
+        scheduledAt: '2026-12-21T10:00:00.000Z',
+        reason: 'failed_before_solve',
+        status: 'pending',
+        completedAt: null,
+      },
+    ]
+  );
+  assert.ok(summary.topPatterns.length >= 1);
+  assert.equal(summary.topPatterns[0].failedAttempts, 3);
+  assert.equal(summary.topPatterns[0].pendingRevisions, 1);
+  assert.ok(summary.summaryText.includes(summary.topPatterns[0].pattern));
+  store.close();
+
+  // 2. Deterministic proactive messages work with zero AI model
+  const morning = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'] });
+  assert.equal(morning.mood, 'waiting');
+  assert.ok(morning.chatText.includes('Valid Anagram'));
+
+  const solved = composeProactiveMessage({ kind: 'solved', solvedTitles: ['Valid Anagram'] });
+  assert.equal(solved.mood, 'solved');
+
+  const stuck = composeProactiveMessage({
+    kind: 'stuck_hint',
+    title: 'Two Sum',
+    slug: 'two-sum',
+    pattern: 'Hash Map',
+    failedAttempts: 2,
+  });
+  assert.equal(stuck.mood, 'nudge');
+  assert.ok(stuck.chatText.includes('hint'));
+
+  const weekly = composeProactiveMessage({
+    kind: 'weekly_summary',
+    summary: 'Solved 8 problems.',
+    nextTopicName: 'Sliding Window',
+  });
+  assert.equal(weekly.mood, 'solved');
+  assert.ok(weekly.chatText.includes('Sliding Window'));
+
+  // 3. Proactive daily cap & dedupe
+  const day = '2026-12-22';
+  const keys = [
+    `morning:${day}`,
+    `solved:${day}:a`,
+    `stuck_hint:${day}:b`,
+    `evening:${day}`,
+  ];
+  assert.equal(keys.length, ALGORYTHM_PROACTIVE_DAILY_CAP);
+  assert.equal(canSendProactiveUpdate(keys, `solved:${day}:c`, day), false);
+  assert.equal(canSendProactiveUpdate(keys.slice(0, 2), `solved:${day}:a`, day), false);
+  assert.equal(canSendProactiveUpdate(keys.slice(0, 2), `solved:${day}:c`, day), true);
+
+  // 4. IST quiet hours: 23:00 IST (17:30 UTC) quiet, 10:00 IST (04:30 UTC) active
+  assert.equal(isQuietHoursIst(new Date('2026-12-22T17:30:00.000Z')), true);
+  assert.equal(isQuietHoursIst(new Date('2026-12-22T04:30:00.000Z')), false);
+
+  // 5. Swappable AI providers
+  const defaultGem = resolveAiProvider({ GEMINI_API_KEY: 'k' });
+  assert.equal(defaultGem.kind, 'gemini');
+  assert.equal(defaultGem.model, 'gemini-helium');
+  assert.equal(defaultGem.configured, true);
+
+  const openai = resolveAiProvider({
+    AI_PROVIDER: 'openai_compatible',
+    AI_BASE_URL: 'https://openrouter.ai/api/v1/',
+    AI_API_KEY: 'sk-test',
+    AI_MODEL: 'gpt-4.1-mini',
+  });
+  assert.equal(openai.kind, 'openai_compatible');
+  assert.equal(openai.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(openai.model, 'gpt-4.1-mini');
+  assert.equal(openai.configured, true);
+
+  const disabled = resolveAiProvider({ AI_PROVIDER: 'none', GEMINI_API_KEY: 'k' });
+  assert.equal(disabled.kind, 'none');
+  assert.equal(disabled.configured, false);
+});

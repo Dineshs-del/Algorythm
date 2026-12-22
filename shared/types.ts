@@ -91,12 +91,17 @@ export interface ToolEvent {
   summary: string;
 }
 
+export type ChatOrigin = 'user' | 'assistant' | 'proactive';
+export type AvatarMood = 'waiting' | 'thinking' | 'solved' | 'nudge';
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   toolEvents: ToolEvent[];
   changedEntities: string[];
+  origin?: ChatOrigin;
+  mood?: AvatarMood | null;
   createdAt: string;
 }
 
