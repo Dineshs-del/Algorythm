@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronUp, RotateCcw } from 'lucide-react';
 import type { AvatarMood } from '../../shared/types.ts';
-import { AlgorythmBunny3D } from './AlgorythmBunny3D.tsx';
+import { AlgorythmBunnySlot } from './AlgorythmBunnySlot.tsx';
 
 const MOODS: Array<{ id: AvatarMood; label: string; hint: string }> = [
   { id: 'waiting', label: 'Waiting', hint: 'Gentle breathing and soft ear sway' },
@@ -24,7 +24,7 @@ export function AlgorythmBunnyPreview() {
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#FBE9DA] text-[#3B2112]">
       {/* Full unobstructed 3D viewport */}
-      <AlgorythmBunny3D mood={mood} resetSignal={resetSignal} />
+      <AlgorythmBunnySlot mood={mood} resetSignal={resetSignal} />
 
       {/* Minimal top-left identity */}
       <div className="pointer-events-none absolute left-5 top-5 select-none sm:left-7 sm:top-6">

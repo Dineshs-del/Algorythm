@@ -18,10 +18,10 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'LeetCode Coach',
+    title: 'Algorythm',
     body: "Open Today's plan.",
     url: '/?screen=today',
-    tag: 'leetcode-coach',
+    tag: 'algorythm',
   };
 
   if (event.data) {

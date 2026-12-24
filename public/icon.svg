@@ -1,6 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="LeetCode Coach">
-  <rect width="512" height="512" rx="112" fill="#0F172A"/>
-  <path d="M188 164L116 256L188 348" fill="none" stroke="#F8FAFC" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M324 164L396 256L324 348" fill="none" stroke="#F8FAFC" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M226 266L250 292L294 218" fill="none" stroke="#38BDF8" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Algorythm">
+  <rect width="512" height="512" rx="112" fill="#FBE9DA"/>
+  <ellipse cx="258" cy="408" rx="134" ry="22" fill="#C47646" fill-opacity="0.24"/>
+  <g transform="rotate(28 306 232)">
+    <rect x="266" y="94" width="78" height="174" rx="39" fill="#E06018"/>
+  </g>
+  <g transform="rotate(16 242 224)">
+    <rect x="198" y="74" width="78" height="186" rx="39" fill="#E8691E"/>
+  </g>
+  <path d="M116 326 A138 138 0 0 1 392 326 C392 384 364 408 254 408 C144 408 116 384 116 326 Z" fill="#E8691E"/>
+  <ellipse cx="186" cy="302" rx="16.5" ry="25" fill="#100E0C"/>
+  <ellipse cx="181" cy="293" rx="4.6" ry="6.8" fill="#FFFFFF"/>
+  <ellipse cx="238" cy="304" rx="17" ry="25.5" fill="#100E0C"/>
+  <ellipse cx="232.5" cy="294.5" rx="4.8" ry="7" fill="#FFFFFF"/>
 </svg>

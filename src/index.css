@@ -6,12 +6,24 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --bg-peach: #fbe9da;
+  --bg-card: #fff9f4;
+  --bg-soft: #f6dec8;
+  --text-brown: #3b2112;
+  --text-muted: #6e4327;
+  --border-warm: #ebd1b8;
+  --accent-orange: #bf490e;
+  --accent-orange-hover: #a63d0a;
+  --shadow-soft: 0 10px 30px -14px rgba(122, 62, 24, 0.16);
+}
+
 @layer base {
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #f7f8fa;
-    color: #111827;
+    background-color: var(--bg-peach);
+    color: var(--text-brown);
   }
 
   h1,
@@ -20,6 +32,12 @@
     font-family: var(--font-display);
     text-wrap: balance;
   }
+}
+
+.soft-card {
+  background-color: var(--bg-card);
+  border-radius: 1.5rem;
+  box-shadow: var(--shadow-soft);
 }
 
 .tabular-nums {

@@ -13,10 +13,10 @@ export function PWAInstallButton() {
       <button
         type="button"
         onClick={() => void install()}
-        className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-[#0F172A] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1E293B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] whitespace-nowrap shrink-0"
+        className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E] whitespace-nowrap shrink-0"
       >
         <Download className="h-4 w-4" aria-hidden="true" />
-        Install app
+        Install Algorythm
       </button>
     );
   }
@@ -27,17 +27,17 @@ export function PWAInstallButton() {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-[#D0D5DD] bg-white px-4 py-2 text-sm font-medium text-[#111827] transition-colors hover:bg-[#F9FAFB] whitespace-nowrap shrink-0"
+          className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-4 py-2 text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F7E5D5] whitespace-nowrap shrink-0"
         >
           <Download className="h-4 w-4" aria-hidden="true" />
           Install on iOS
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-            <div className="w-full max-w-sm rounded-xl border border-[#E4E7EC] bg-white p-6">
-              <h3 className="text-base font-semibold text-[#111827]">Install on iPhone or iPad</h3>
-              <p className="mt-2 text-sm leading-relaxed text-[#4B5563]">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#3B2112]/40 p-4">
+            <div className="w-full max-w-sm rounded-3xl bg-[#FFF9F4] p-6 shadow-[0_18px_42px_-18px_rgba(59,33,18,0.35)]">
+              <h3 className="text-base font-semibold text-[#3B2112]">Install Algorythm on iPhone or iPad</h3>
+              <p className="mt-2 text-sm leading-relaxed text-[#6E4327]">
                 1. Tap the Share button in Safari.
                 <br />
                 2. Scroll down and select Add to Home Screen.
@@ -45,7 +45,7 @@ export function PWAInstallButton() {
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(false)}
-                className="mt-5 min-h-[44px] w-full rounded-lg bg-[#0F172A] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E293B]"
+                className="mt-5 min-h-[44px] w-full rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white hover:bg-[#A63D0A]"
               >
                 Close
               </button>

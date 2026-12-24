@@ -18,12 +18,12 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
           id: '/',
-          name: 'LeetCode Coach',
-          short_name: 'LC Coach',
+          name: 'Algorythm',
+          short_name: 'Algorythm',
           description:
-            'Single-user LeetCode study coach with automatic sync, weekly topic planning, spaced revision, reminders, and AI chat.',
-          theme_color: '#0F172A',
-          background_color: '#F7F8FA',
+            'Your cheerful LeetCode and DSA practice buddy with automatic sync, weekly topic planning, spaced revision, reminders, and gentle hints.',
+          theme_color: '#FBE9DA',
+          background_color: '#FBE9DA',
           display: 'standalone',
           start_url: '/?screen=today',
           scope: '/',

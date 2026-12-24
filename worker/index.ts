@@ -623,7 +623,7 @@ export default {
       if (url.pathname === '/api/push/test' && request.method === 'POST') {
         return jsonResponse(
           await sendWebPushViaFetch(store, getPushEnv(env), {
-            title: 'LeetCode Coach test notification',
+            title: 'Algorythm test notification',
             body: 'Notifications are working. Tapping opens Today.',
             url: '/?screen=today',
             tag: 'test-push',

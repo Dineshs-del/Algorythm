@@ -1,30 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Trash2, Wrench } from 'lucide-react';
-import type { ChatMessage, ToolEvent } from '../../shared/types.ts';
+import { ArrowUp, Trash2 } from 'lucide-react';
+import type { AvatarMood, ChatMessage } from '../../shared/types.ts';
 import { api, streamChatMessage } from '../lib/api.ts';
+import { BunnyStaticMark } from './AlgorythmBunnySlot.tsx';
 
 interface ChatViewProps {
   geminiConfigured: boolean;
-  geminiModel: string;
   onDataChanged: () => Promise<void>;
 }
 
 const STARTER_PROMPTS = [
   "What's on my plan today?",
   'Change this week to sliding window',
-  'Give me a step-by-step hint for my first problem',
-  'Show my progress and weak areas',
+  'Give me a tiny first hint',
+  'Which patterns should I practise?',
 ];
 
-export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatViewProps) {
+export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [draftText, setDraftText] = useState('');
-  const [activeTool, setActiveTool] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
   const [draftChanges, setDraftChanges] = useState<string[]>([]);
-  const [draftTools, setDraftTools] = useState<ToolEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -48,7 +47,7 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, draftText, activeTool]);
+  }, [messages, draftText, working]);
 
   const sendMessage = async (textToSend?: string) => {
     const clean = (textToSend ?? input).trim();
@@ -57,9 +56,8 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
     setInput('');
     setStreaming(true);
     setDraftText('');
-    setDraftTools([]);
     setDraftChanges([]);
-    setActiveTool(null);
+    setWorking(false);
 
     let mutated = false;
 
@@ -70,12 +68,11 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
       onDelta: (chunk) => {
         setDraftText((prev) => prev + chunk);
       },
-      onToolStart: (name) => {
-        setActiveTool(name);
+      onToolStart: () => {
+        setWorking(true);
       },
-      onToolEnd: (ev, changed) => {
-        setActiveTool(null);
-        setDraftTools((prev) => [...prev, ev]);
+      onToolEnd: (_ev, changed) => {
+        setWorking(false);
         if (changed) {
           mutated = true;
           setDraftChanges((prev) => [...prev, changed]);
@@ -84,9 +81,8 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
       onDone: (assistantMsg) => {
         setMessages((prev) => [...prev, assistantMsg]);
         setDraftText('');
-        setDraftTools([]);
         setDraftChanges([]);
-        setActiveTool(null);
+        setWorking(false);
         setStreaming(false);
         if (mutated) {
           void onDataChanged();
@@ -95,7 +91,7 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
       onError: (msg) => {
         setError(msg);
         setDraftText('');
-        setActiveTool(null);
+        setWorking(false);
         setStreaming(false);
       },
     });
@@ -118,23 +114,38 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
     }
   };
 
+  const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+  const activeMood: AvatarMood = streaming
+    ? 'thinking'
+    : (lastAssistant?.mood ?? 'waiting');
+
+  const moodLabel =
+    activeMood === 'thinking'
+      ? 'Thinking…'
+      : activeMood === 'solved'
+        ? 'Celebrating your progress'
+        : activeMood === 'nudge'
+          ? 'Checking in with you'
+          : 'Ready for your questions and updates';
+
   return (
     <div className="flex h-[calc(100dvh-148px)] flex-col lg:h-[calc(100dvh-96px)]">
-      {/* Header */}
-      <div className="flex items-end justify-between border-b border-[#E4E7EC] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#111827]">Coach chat</h1>
-          <p className="mt-1 text-sm text-[#6B7280]">
-            Model: <span className="font-mono text-xs text-[#374151]">{geminiModel}</span>
-            <span className="mx-2 text-[#D1D5DB]" aria-hidden="true">·</span>
-            Tool-backed answers
-          </p>
+      {/* Header: bunny talks; model and tool names hidden */}
+      <div className="flex items-center justify-between gap-3 border-b border-[#EBD1B8] pb-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <BunnyStaticMark className="h-11 w-11 shrink-0 rounded-2xl shadow-[0_6px_16px_-10px_rgba(122,62,24,0.28)]" />
+          <div className="min-w-0">
+            <h1 className="text-xl font-bold tracking-tight text-[#3B2112] sm:text-2xl truncate">
+              Algorythm
+            </h1>
+            <p className="text-xs text-[#6E4327] truncate">{moodLabel}</p>
+          </div>
         </div>
         {messages.length > 0 && (
           <button
             type="button"
             onClick={() => void handleClear()}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#D0D5DD] bg-white px-3 py-1.5 text-sm text-[#4B5563] hover:bg-[#F9FAFB] whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#FFF9F4] px-3 py-1.5 text-sm text-[#6E4327] shadow-[0_4px_14px_-10px_rgba(122,62,24,0.22)] hover:bg-[#F7E5D5] hover:text-[#3B2112] whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-4 w-4" aria-hidden="true" />
             Clear
@@ -143,23 +154,25 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
       </div>
 
       {!geminiConfigured && (
-        <div className="mt-4 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
-          GEMINI_API_KEY is not set on this server. Today, Progress, Settings, and sync continue working without chat.
+        <div className="mt-4 rounded-2xl bg-[#FFF2E2] px-4 py-3 text-sm text-[#6E3611]">
+          Chat replies are currently paused because no AI key is configured on the server. Today&apos;s plan, sync, reminders, and check-ins keep working normally.
         </div>
       )}
 
-      {/* Messages area */}
+      {/* Unified conversation: questions + Algorythm proactive updates */}
       <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-1">
         {loading ? (
           <div className="space-y-3 py-6">
-            <div className="h-12 w-2/3 rounded-lg bg-[#ECEEF2]" />
-            <div className="ml-auto h-10 w-1/2 rounded-lg bg-[#E4E7EC]" />
+            <div className="h-12 w-2/3 rounded-2xl bg-[#F5DECB]" />
+            <div className="ml-auto h-10 w-1/2 rounded-2xl bg-[#F2D5BC]" />
           </div>
         ) : messages.length === 0 && !streaming ? (
-          <div className="rounded-xl border border-[#E4E7EC] bg-white p-6">
-            <p className="text-base font-medium text-[#111827]">Ask your coach to plan, check, or hint</p>
-            <p className="mt-1 text-sm text-[#6B7280]">
-              Replies always read from your live database and report what changed after any edit.
+          <div className="rounded-3xl bg-[#FFF9F4] p-6 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)]">
+            <p className="text-base font-semibold text-[#3B2112]">
+              Hey! Ask me for a hint, a topic switch, or today&apos;s plan.
+            </p>
+            <p className="mt-1 text-sm text-[#6E4327]">
+              My daily check-ins, solve celebrations, and weekly wrap-ups also land right here.
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
               {STARTER_PROMPTS.map((prompt) => (
@@ -167,7 +180,7 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
                   key={prompt}
                   type="button"
                   onClick={() => void sendMessage(prompt)}
-                  className="min-h-[40px] rounded-lg border border-[#D0D5DD] bg-[#F9FAFB] px-3.5 py-2 text-left text-sm text-[#374151] transition-colors hover:bg-[#F3F4F6]"
+                  className="min-h-[40px] rounded-2xl bg-[#F6DEC8] px-3.5 py-2 text-left text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1]"
                 >
                   {prompt}
                 </button>
@@ -180,30 +193,28 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
               key={msg.id}
               className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
             >
-              <div
-                className={`max-w-[88%] whitespace-pre-wrap rounded-xl px-4 py-3 text-sm leading-relaxed sm:max-w-[78%] ${
-                  msg.role === 'user'
-                    ? 'bg-[#0F172A] text-white'
-                    : 'border border-[#E4E7EC] bg-white text-[#111827]'
-                }`}
-              >
-                {msg.content}
+              <div className={`flex max-w-[92%] items-end gap-2 sm:max-w-[80%] ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
+                {msg.role === 'assistant' && (
+                  <BunnyStaticMark className="mb-0.5 h-7 w-7 shrink-0 rounded-xl" />
+                )}
+                <div
+                  className={`whitespace-pre-wrap rounded-3xl px-4 py-3 text-sm leading-relaxed ${
+                    msg.role === 'user'
+                      ? 'bg-[#BF490E] text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.45)]'
+                      : 'bg-[#FFF9F4] text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]'
+                  }`}
+                >
+                  {msg.origin === 'proactive' && (
+                    <span className="mb-1 block text-[11px] font-medium text-[#9A3808]">
+                      Algorythm update
+                    </span>
+                  )}
+                  {msg.content}
+                </div>
               </div>
 
-              {msg.toolEvents.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#6B7280]">
-                  <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
-                  {msg.toolEvents.map((ev, idx) => (
-                    <span key={`${msg.id}-t-${idx}`} className="font-mono">
-                      {ev.name}
-                      {idx < msg.toolEvents.length - 1 ? ' ·' : ''}
-                    </span>
-                  ))}
-                </div>
-              )}
-
               {msg.changedEntities.length > 0 && (
-                <div className="mt-2 w-full max-w-[88%] rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2 text-xs text-[#166534] sm:max-w-[78%]">
+                <div className="mt-2 ml-9 max-w-[84%] rounded-2xl bg-[#EAF5EE] px-3.5 py-2 text-xs text-[#1E6B42] sm:max-w-[74%]">
                   <span className="font-semibold">What changed:</span>{' '}
                   {msg.changedEntities.join(' · ')}
                 </div>
@@ -214,19 +225,14 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
 
         {streaming && (
           <div className="flex flex-col items-start space-y-2">
-            {activeTool && (
-              <p className="inline-flex items-center gap-1.5 text-xs text-[#4B5563]">
-                <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
-                Running <span className="font-mono">{activeTool}</span>…
-              </p>
-            )}
-            {draftText && (
-              <div className="max-w-[88%] whitespace-pre-wrap rounded-xl border border-[#E4E7EC] bg-white px-4 py-3 text-sm leading-relaxed text-[#111827] sm:max-w-[78%]">
-                {draftText}
+            <div className="flex max-w-[92%] items-end gap-2 sm:max-w-[80%]">
+              <BunnyStaticMark className="mb-0.5 h-7 w-7 shrink-0 rounded-xl" />
+              <div className="whitespace-pre-wrap rounded-3xl bg-[#FFF9F4] px-4 py-3 text-sm leading-relaxed text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]">
+                {draftText || (working ? 'Checking your plan…' : 'Thinking…')}
               </div>
-            )}
-            {draftTools.length > 0 && draftChanges.length > 0 && (
-              <div className="w-full max-w-[88%] rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2 text-xs text-[#166534] sm:max-w-[78%]">
+            </div>
+            {draftChanges.length > 0 && (
+              <div className="ml-9 max-w-[84%] rounded-2xl bg-[#EAF5EE] px-3.5 py-2 text-xs text-[#1E6B42] sm:max-w-[74%]">
                 <span className="font-semibold">What changed:</span> {draftChanges.join(' · ')}
               </div>
             )}
@@ -234,7 +240,7 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
         )}
 
         {error && (
-          <div role="alert" className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]">
+          <div role="alert" className="rounded-2xl bg-[#FCECEB] px-4 py-3 text-sm text-[#991B1B]">
             {error}
           </div>
         )}
@@ -247,10 +253,10 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
           e.preventDefault();
           void sendMessage();
         }}
-        className="mt-3 flex items-end gap-2 border-t border-[#E4E7EC] pt-3"
+        className="mt-3 flex items-end gap-2 border-t border-[#EBD1B8] pt-3"
       >
         <label htmlFor="coach-chat-input" className="sr-only">
-          Message LeetCode Coach
+          Message Algorythm
         </label>
         <textarea
           id="coach-chat-input"
@@ -258,19 +264,19 @@ export function ChatView({ geminiConfigured, geminiModel, onDataChanged }: ChatV
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask about today, change this week's topic, or request a hint…"
-          className="max-h-36 min-h-[44px] flex-1 resize-y rounded-xl border border-[#D0D5DD] bg-white px-3.5 py-2.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
+          placeholder="Ask Algorythm for a hint, plan update, or check-in…"
+          className="max-h-36 min-h-[46px] flex-1 resize-y rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-4 py-3 text-sm text-[#3B2112] placeholder:text-[#A47958] focus:border-[#BF490E] focus:outline-none focus:ring-2 focus:ring-[#BF490E]/20"
         />
         <button
           type="submit"
           disabled={streaming || !input.trim()}
           aria-label="Send message"
-          className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#0F172A] text-white transition-colors hover:bg-[#1E293B] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8]"
+          className="inline-flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-2xl bg-[#BF490E] text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.55)] transition-colors hover:bg-[#A63D0A] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E]"
         >
           <ArrowUp className="h-5 w-5" aria-hidden="true" />
         </button>
       </form>
-      <p className="mt-1.5 hidden text-xs text-[#6B7280] sm:block">
+      <p className="mt-1.5 hidden text-xs text-[#6E4327] sm:block">
         Enter sends · Shift+Enter adds a new line
       </p>
     </div>

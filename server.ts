@@ -327,7 +327,7 @@ async function bootstrap() {
 
   api.post('/push/test', async (_req, res) => {
     const result = await sendPushToAll(store, {
-      title: 'LeetCode Coach test notification',
+      title: 'Algorythm test notification',
       body: 'Notifications are working. Tapping opens Today.',
       url: '/?screen=today',
       tag: 'test-push',
@@ -382,11 +382,11 @@ async function bootstrap() {
 
   const port = Number(process.env.PORT ?? 3000);
   app.listen(port, '0.0.0.0', () => {
-    console.log(`LeetCode Coach listening on http://localhost:${port}`);
+    console.log(`Algorythm listening on http://localhost:${port}`);
   });
 }
 
 bootstrap().catch((err) => {
-  console.error('Failed to start LeetCode Coach:', err);
+  console.error('Failed to start Algorythm:', err);
   process.exit(1);
 });

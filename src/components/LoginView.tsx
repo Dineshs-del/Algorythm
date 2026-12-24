@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Lock } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { BunnyStaticMark } from './AlgorythmBunnySlot.tsx';
 
 interface LoginViewProps {
   needsSetup: boolean;
@@ -48,29 +48,27 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#F7F8FA] px-4 py-10">
-      <div className="w-full max-w-sm rounded-xl border border-[#E4E7EC] bg-white p-7">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#0F172A] text-white">
-            <Lock className="h-5 w-5" aria-hidden="true" />
-          </div>
+    <div className="flex min-h-screen items-center justify-center bg-[#FBE9DA] px-4 py-10 text-[#3B2112]">
+      <div className="w-full max-w-sm rounded-3xl bg-[#FFF9F4] p-7 shadow-[0_14px_38px_-16px_rgba(122,62,24,0.2)]">
+        <div className="flex items-center gap-3.5">
+          <BunnyStaticMark className="h-12 w-12 shrink-0 rounded-2xl" />
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-[#111827]">LeetCode Coach</h1>
-            <p className="text-xs text-[#6B7280]">
-              {needsSetup ? 'First-run passphrase setup' : 'Private study workspace'}
+            <h1 className="text-xl font-bold tracking-tight text-[#3B2112]">Algorythm</h1>
+            <p className="text-xs text-[#6E4327]">
+              {needsSetup ? 'First-run passphrase setup' : 'Your private practice buddy'}
             </p>
           </div>
         </div>
 
-        <p className="mt-5 text-sm leading-relaxed text-[#4B5563]">
+        <p className="mt-5 text-sm leading-relaxed text-[#6E4327]">
           {needsSetup
-            ? 'Create a passphrase to protect your study plan, sync history, and chat on this instance. Setting APP_PASSPHRASE in server secrets will override this.'
-            : 'Enter your passphrase to unlock Today, Progress, Settings, and Chat.'}
+            ? 'Create a passphrase to keep your study plan, sync history, and chat private on this server.'
+            : 'Enter your passphrase to unlock Today, Chat, Progress, and Settings.'}
         </p>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
           <div>
-            <label htmlFor="passphrase" className="block text-sm font-medium text-[#374151]">
+            <label htmlFor="passphrase" className="block text-sm font-medium text-[#3B2112]">
               {needsSetup ? 'New passphrase' : 'Passphrase'}
             </label>
             <input
@@ -80,7 +78,7 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               placeholder={needsSetup ? 'Minimum 6 characters' : 'Enter passphrase'}
-              className="mt-1.5 block min-h-[44px] w-full rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
+              className="mt-1.5 block min-h-[44px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-4 py-2 text-sm text-[#3B2112] placeholder:text-[#A47958] focus:border-[#BF490E] focus:outline-none focus:ring-2 focus:ring-[#BF490E]/20"
               autoFocus
             />
           </div>
@@ -89,7 +87,7 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
             <div>
               <label
                 htmlFor="confirm-passphrase"
-                className="block text-sm font-medium text-[#374151]"
+                className="block text-sm font-medium text-[#3B2112]"
               >
                 Confirm passphrase
               </label>
@@ -100,13 +98,13 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
                 value={confirmPassphrase}
                 onChange={(e) => setConfirmPassphrase(e.target.value)}
                 placeholder="Re-enter passphrase"
-                className="mt-1.5 block min-h-[44px] w-full rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
+                className="mt-1.5 block min-h-[44px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-4 py-2 text-sm text-[#3B2112] placeholder:text-[#A47958] focus:border-[#BF490E] focus:outline-none focus:ring-2 focus:ring-[#BF490E]/20"
               />
             </div>
           )}
 
           {error && (
-            <p role="alert" className="text-sm text-[#B91C1C]">
+            <p role="alert" className="text-sm text-[#A12622]">
               {error}
             </p>
           )}
@@ -114,7 +112,7 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
           <button
             type="submit"
             disabled={submitting}
-            className="min-h-[44px] w-full rounded-lg bg-[#0F172A] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1E293B] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8]"
+            className="min-h-[46px] w-full rounded-2xl bg-[#BF490E] px-4 py-2.5 text-sm font-semibold text-white shadow-[0_8px_20px_-10px_rgba(191,73,14,0.55)] transition-colors hover:bg-[#A63D0A] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E]"
           >
             {submitting
               ? needsSetup
@@ -126,19 +124,12 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
           </button>
         </form>
 
-        <div className="mt-5 flex items-center justify-center gap-4 border-t border-[#ECEEF2] pt-4 text-center">
+        <div className="mt-5 border-t border-[#F0DCC9] pt-4 text-center">
           <a
             href="/?preview=bunny"
-            className="text-sm font-medium text-[#C25A1A] hover:underline whitespace-nowrap"
+            className="text-sm font-medium text-[#BF490E] hover:underline whitespace-nowrap"
           >
             Open 3D Bunny Preview
-          </a>
-          <span className="text-[#D1D5DB]" aria-hidden="true">·</span>
-          <a
-            href="/avatar-demo.html"
-            className="text-xs font-medium text-[#6B7280] hover:underline whitespace-nowrap"
-          >
-            Earlier Demos
           </a>
         </div>
       </div>
