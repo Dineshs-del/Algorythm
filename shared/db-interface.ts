@@ -2,6 +2,8 @@ import type {
   ChatMessage,
   CoachSettings,
   DailyAssignment,
+  DailyCheckIn,
+  LearnerNote,
   Problem,
   PushSubscriptionRecord,
   RevisionItem,
@@ -34,6 +36,7 @@ export interface CoachStore {
   insertSubmission(sub: SubmissionRecord): Promise<boolean>; // returns true if newly inserted
   insertSubmissionsBulk(subs: SubmissionRecord[]): Promise<void>;
   listRecentSubmissions(slug?: string, limit?: number): Promise<SubmissionRecord[]>;
+  listAcceptedSubmissionTimestamps(sinceIso?: string): Promise<string[]>;
 
   // Weekly Plans
   getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null>;
@@ -87,4 +90,12 @@ export interface CoachStore {
   createSession(tokenHash: string, expiresAt: string): Promise<void>;
   hasValidSession(tokenHash: string, nowIso: string): Promise<boolean>;
   deleteSession(tokenHash: string): Promise<void>;
+
+  // Learner notes & daily check-ins
+  listLearnerNotes(limit?: number): Promise<LearnerNote[]>;
+  upsertLearnerNote(note: LearnerNote): Promise<void>;
+  deleteLearnerNote(id: string): Promise<boolean>;
+  getDailyCheckIn(dateKey: string): Promise<DailyCheckIn | null>;
+  listDailyCheckIns(startDate: string, endDate: string): Promise<DailyCheckIn[]>;
+  upsertDailyCheckIn(entry: DailyCheckIn): Promise<void>;
 }

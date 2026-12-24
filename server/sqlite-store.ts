@@ -7,7 +7,9 @@ import type {
   ChatMessage,
   CoachSettings,
   DailyAssignment,
+  DailyCheckIn,
   Difficulty,
+  LearnerNote,
   Problem,
   PushSubscriptionRecord,
   RevisionItem,
@@ -138,6 +140,10 @@ export class SqliteCoachStore implements CoachStore {
     }
     if (!colNames.has('mood')) {
       this.db.exec('ALTER TABLE chat_messages ADD COLUMN mood TEXT');
+    }
+    const migration3Path = path.resolve(process.cwd(), 'migrations', '0003_tutor_notes_checkins.sql');
+    if (fs.existsSync(migration3Path)) {
+      this.db.exec(fs.readFileSync(migration3Path, 'utf-8'));
     }
   }
 
@@ -447,6 +453,19 @@ export class SqliteCoachStore implements CoachStore {
       lang: r.lang ? String(r.lang) : null,
       isAccepted: Number(r.is_accepted) === 1,
     }));
+  }
+
+  async listAcceptedSubmissionTimestamps(sinceIso?: string): Promise<string[]> {
+    const rows = (
+      sinceIso
+        ? this.db
+            .prepare('SELECT submitted_at FROM submissions WHERE is_accepted = 1 AND submitted_at >= ? ORDER BY submitted_at DESC')
+            .all(sinceIso)
+        : this.db
+            .prepare('SELECT submitted_at FROM submissions WHERE is_accepted = 1 ORDER BY submitted_at DESC')
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => String(r.submitted_at));
   }
 
   async getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null> {
@@ -898,5 +917,80 @@ export class SqliteCoachStore implements CoachStore {
 
   async deleteSession(tokenHash: string): Promise<void> {
     this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  async listLearnerNotes(limit = 50): Promise<LearnerNote[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM learner_notes ORDER BY updated_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      category: String(r.category) as LearnerNote['category'],
+      content: String(r.content),
+      topic: r.topic ? String(r.topic) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertLearnerNote(note: LearnerNote): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO learner_notes (id, category, content, topic, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           category = excluded.category,
+           content = excluded.content,
+           topic = excluded.topic,
+           updated_at = excluded.updated_at`
+      )
+      .run(note.id, note.category, note.content, note.topic, note.createdAt, note.updatedAt);
+  }
+
+  async deleteLearnerNote(id: string): Promise<boolean> {
+    const res = this.db.prepare('DELETE FROM learner_notes WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  async getDailyCheckIn(dateKey: string): Promise<DailyCheckIn | null> {
+    const r = this.db
+      .prepare('SELECT * FROM daily_check_ins WHERE date_key = ?')
+      .get(dateKey) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      dateKey: String(r.date_key),
+      kind: String(r.kind) as DailyCheckIn['kind'],
+      summary: String(r.summary ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async listDailyCheckIns(startDate: string, endDate: string): Promise<DailyCheckIn[]> {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM daily_check_ins WHERE date_key >= ? AND date_key <= ? ORDER BY date_key DESC'
+      )
+      .all(startDate, endDate) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      dateKey: String(r.date_key),
+      kind: String(r.kind) as DailyCheckIn['kind'],
+      summary: String(r.summary ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertDailyCheckIn(entry: DailyCheckIn): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO daily_check_ins (date_key, kind, summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(date_key) DO UPDATE SET
+           kind = excluded.kind,
+           summary = excluded.summary,
+           updated_at = excluded.updated_at`
+      )
+      .run(entry.dateKey, entry.kind, entry.summary, entry.createdAt, entry.updatedAt);
   }
 }

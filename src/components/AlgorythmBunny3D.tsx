@@ -3,11 +3,16 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { AvatarMood } from '../../shared/types.ts';
+import { computeBunnyFraming, type BunnyMode } from '../lib/bunny-layout.ts';
 
 export interface AlgorythmBunny3DProps {
   mood: AvatarMood;
   resetSignal?: number;
   embedded?: boolean;
+  /** 'preview' enables full orbit/zoom; 'large'/'header'/'compact' tune pacing & controls */
+  mode?: BunnyMode | 'preview';
+  /** Allow OrbitControls dragging (defaults to true only in 'preview' mode) */
+  interactive?: boolean;
   className?: string;
 }
 
@@ -57,9 +62,9 @@ function createSoftShadowTexture(): THREE.CanvasTexture {
       size / 2,
       size * 0.48
     );
-    grad.addColorStop(0.0, 'rgba(138, 66, 26, 0.36)');
-    grad.addColorStop(0.45, 'rgba(155, 80, 38, 0.18)');
-    grad.addColorStop(0.78, 'rgba(170, 96, 54, 0.05)');
+    grad.addColorStop(0.0, 'rgba(138, 66, 26, 0.32)');
+    grad.addColorStop(0.45, 'rgba(155, 80, 38, 0.15)');
+    grad.addColorStop(0.78, 'rgba(170, 96, 54, 0.04)');
     grad.addColorStop(1.0, 'rgba(170, 96, 54, 0.0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
@@ -87,7 +92,7 @@ function buildDomeBodyGeometry(): THREE.LatheGeometry {
   ];
   const curve = new THREE.SplineCurve(profile.map(([x, y]) => new THREE.Vector2(x, y)));
   const pts = curve.getPoints(36).map((p) => new THREE.Vector2(Math.max(0, p.x), Math.max(0, p.y)));
-  const geom = new THREE.LatheGeometry(pts, 64);
+  const geom = new THREE.LatheGeometry(pts, 56);
   geom.computeVertexNormals();
   return geom;
 }
@@ -105,47 +110,55 @@ function buildEarGeometry(): THREE.LatheGeometry {
     [0.0, 1.12],
   ];
   const curve = new THREE.SplineCurve(profile.map(([x, y]) => new THREE.Vector2(x, y)));
-  const pts = curve.getPoints(28).map((p) => new THREE.Vector2(Math.max(0, p.x), Math.max(0, p.y)));
-  const geom = new THREE.LatheGeometry(pts, 40);
+  const pts = curve.getPoints(24).map((p) => new THREE.Vector2(Math.max(0, p.x), Math.max(0, p.y)));
+  const geom = new THREE.LatheGeometry(pts, 36);
   geom.computeVertexNormals();
   return geom;
-}
-
-const DEFAULT_TARGET = new THREE.Vector3(0.06, 0.98, 0);
-
-function getFramedCameraPosition(aspect: number, embedded: boolean): THREE.Vector3 {
-  // Pull back smoothly on narrow portrait screens so ears, dome, and shadow never crop.
-  const baseDist = embedded ? 4.35 : 4.8;
-  const aspectFactor = aspect < 1 ? Math.min(1.85, 1 / Math.max(0.52, aspect)) : 1;
-  const dist = baseDist * aspectFactor;
-  return new THREE.Vector3(0.06, embedded ? 1.48 : 1.56, dist);
 }
 
 export default function AlgorythmBunny3D({
   mood,
   resetSignal = 0,
   embedded = false,
+  mode,
+  interactive,
   className = '',
 }: AlgorythmBunny3DProps) {
+  const effectiveMode: BunnyMode | 'preview' = mode ?? (embedded ? 'large' : 'preview');
+  const allowOrbit = interactive ?? effectiveMode === 'preview';
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const moodRef = useRef<AvatarMood>(mood);
+  const modeRef = useRef<BunnyMode | 'preview'>(effectiveMode);
+  const allowOrbitRef = useRef<boolean>(allowOrbit);
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const reframeFnRef = useRef<(() => void) | null>(null);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
   const [webglError, setWebglError] = useState(false);
 
   useEffect(() => {
     moodRef.current = mood;
+    wakeLoopRef.current?.();
   }, [mood]);
 
   useEffect(() => {
-    if (resetSignal > 0 && cameraRef.current && controlsRef.current && containerRef.current) {
-      const w = containerRef.current.clientWidth || window.innerWidth;
-      const h = containerRef.current.clientHeight || window.innerHeight;
-      cameraRef.current.position.copy(getFramedCameraPosition(w / Math.max(1, h), embedded));
-      controlsRef.current.target.copy(DEFAULT_TARGET);
-      controlsRef.current.update();
+    modeRef.current = effectiveMode;
+    allowOrbitRef.current = allowOrbit;
+    if (controlsRef.current) {
+      controlsRef.current.enabled = allowOrbit;
+      controlsRef.current.enableZoom = effectiveMode === 'preview';
     }
-  }, [resetSignal, embedded]);
+    reframeFnRef.current?.();
+    wakeLoopRef.current?.();
+  }, [effectiveMode, allowOrbit]);
+
+  useEffect(() => {
+    if (resetSignal > 0) {
+      reframeFnRef.current?.();
+      wakeLoopRef.current?.();
+    }
+  }, [resetSignal]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -156,7 +169,7 @@ export default function AlgorythmBunny3D({
       renderer = new THREE.WebGLRenderer({
         antialias: true,
         powerPreference: 'high-performance',
-        alpha: false,
+        alpha: true,
       });
     } catch {
       setWebglError(true);
@@ -169,23 +182,27 @@ export default function AlgorythmBunny3D({
     const isSoftwareGl = /swiftshader|llvmpipe|software|mesa/i.test(rendererStr);
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    // Calibrated tone mapping so matte orange stays rich and saturated even under software WebGL.
+    // Calibrated tone mapping keeps matte orange rich and saturated even under software WebGL.
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = isSoftwareGl ? 0.9 : 0.96;
+    renderer.toneMappingExposure = isSoftwareGl ? 0.92 : 0.98;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1.5 : 2));
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.setClearColor('#FBE9DA', 1);
+    // Transparent canvas eliminates any grey floor band or rectangle seam over cards/peach ground.
+    renderer.setClearColor(0x000000, 0);
+    renderer.shadowMap.enabled = false;
 
-    const width = container.clientWidth || window.innerWidth;
-    const height = container.clientHeight || window.innerHeight;
-    const initialAspect = width / Math.max(1, height);
-    renderer.setSize(width, height);
+    const initialW = Math.max(1, container.clientWidth || 128);
+    const initialH = Math.max(1, container.clientHeight || 128);
+    const initialAspect = initialW / initialH;
+    renderer.setSize(initialW, initialH, true);
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    if (!allowOrbitRef.current) {
+      renderer.domElement.style.pointerEvents = 'none';
+    }
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#FBE9DA');
-    scene.fog = new THREE.Fog('#FBE9DA', 9, 26);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
@@ -194,81 +211,54 @@ export default function AlgorythmBunny3D({
     scene.environmentIntensity = 0.36;
 
     const camera = new THREE.PerspectiveCamera(34, initialAspect, 0.1, 45);
-    camera.position.copy(getFramedCameraPosition(initialAspect, embedded));
+    const initialFraming = computeBunnyFraming(initialAspect, modeRef.current);
+    camera.position.set(initialFraming.targetX, initialFraming.cameraY, initialFraming.distance);
     cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.copy(DEFAULT_TARGET);
+    controls.target.set(initialFraming.targetX, initialFraming.targetY, 0);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
     controls.enablePan = false;
-    controls.enableZoom = !embedded;
-    controls.minDistance = 3.0;
-    controls.maxDistance = 11.5;
+    controls.enableZoom = modeRef.current === 'preview';
+    controls.enabled = allowOrbitRef.current;
+    controls.minDistance = 3.2;
+    controls.maxDistance = 12.5;
     controls.minPolarAngle = Math.PI * 0.24;
-    controls.maxPolarAngle = Math.PI * 0.49;
-    if (embedded) {
-      renderer.domElement.style.touchAction = 'pan-y';
-    }
+    controls.maxPolarAngle = Math.PI * 0.5;
     controls.update();
     controlsRef.current = controls;
 
-    // Warm, balanced studio lighting that preserves rich tangerine hue without washout.
-    const hemiLight = new THREE.HemisphereLight('#FFF5EB', '#D69A72', isSoftwareGl ? 0.56 : 0.68);
+    // Warm studio lighting preserving rich tangerine hue without washout.
+    const hemiLight = new THREE.HemisphereLight('#FFF5EB', '#D69A72', isSoftwareGl ? 0.58 : 0.72);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight('#FFF1DE', isSoftwareGl ? 1.25 : 1.5);
+    const keyLight = new THREE.DirectionalLight('#FFF1DE', isSoftwareGl ? 1.28 : 1.52);
     keyLight.position.set(-2.5, 4.9, 3.8);
-    if (!isSoftwareGl) {
-      keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(1024, 1024);
-      keyLight.shadow.camera.near = 1.0;
-      keyLight.shadow.camera.far = 14.0;
-      keyLight.shadow.camera.left = -2.4;
-      keyLight.shadow.camera.right = 2.4;
-      keyLight.shadow.camera.top = 3.2;
-      keyLight.shadow.camera.bottom = -1.6;
-      keyLight.shadow.bias = -0.0005;
-      keyLight.shadow.normalBias = 0.03;
-    }
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight('#FFD9B8', 0.48);
+    const rimLight = new THREE.DirectionalLight('#FFD9B8', 0.5);
     rimLight.position.set(3.8, 2.8, -2.5);
     scene.add(rimLight);
 
-    const catchLight = new THREE.DirectionalLight('#FFFFFF', 0.3);
+    const catchLight = new THREE.DirectionalLight('#FFFFFF', 0.32);
     catchLight.position.set(2.0, 2.6, 4.8);
     scene.add(catchLight);
 
-    // Seamless studio floor
-    const floorGeom = new THREE.PlaneGeometry(36, 36);
-    const floorMat = new THREE.MeshStandardMaterial({
-      color: '#F8DFCA',
-      roughness: 0.98,
-      metalness: 0.0,
-    });
-    const floorMesh = new THREE.Mesh(floorGeom, floorMat);
-    floorMesh.rotation.x = -Math.PI / 2;
-    floorMesh.position.y = 0;
-    floorMesh.receiveShadow = !isSoftwareGl;
-    scene.add(floorMesh);
-
-    // Soft contact shadow directly under y = 0
+    // Soft radial contact shadow directly beneath the bunny — NO opaque floor plane.
     const shadowTex = createSoftShadowTexture();
-    const shadowGeom = new THREE.PlaneGeometry(2.7, 2.2);
+    const shadowGeom = new THREE.PlaneGeometry(2.55, 2.05);
     const shadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
       depthWrite: false,
-      opacity: 0.96,
+      opacity: 0.9,
     });
     const shadowMesh = new THREE.Mesh(shadowGeom, shadowMat);
     shadowMesh.rotation.x = -Math.PI / 2;
     shadowMesh.position.set(0.05, 0.004, 0.04);
     scene.add(shadowMesh);
 
-    // Deeper warm matte orange clay/vinyl material (stays rich instead of pale/washed-out)
     const noiseTex = createMatteNoiseTexture();
     const bodyMat = new THREE.MeshPhysicalMaterial({
       color: '#E8691E',
@@ -281,7 +271,6 @@ export default function AlgorythmBunny3D({
       envMapIntensity: 0.32,
     });
 
-    // Glossy black oval eyes with strong contrast against matte orange body
     const eyeMat = new THREE.MeshPhysicalMaterial({
       color: '#0A0B0E',
       roughness: 0.06,
@@ -300,8 +289,6 @@ export default function AlgorythmBunny3D({
     const bodyGeom = buildDomeBodyGeometry();
     const bodyMesh = new THREE.Mesh(bodyGeom, bodyMat);
     bodyMesh.scale.set(1.06, 1.0, 0.95);
-    bodyMesh.castShadow = !isSoftwareGl;
-    bodyMesh.receiveShadow = !isSoftwareGl;
     bodyTilt.add(bodyMesh);
 
     const earGeom = buildEarGeometry();
@@ -311,8 +298,6 @@ export default function AlgorythmBunny3D({
     leftEarPivot.rotation.set(-0.06, 0.0, -0.34);
     const leftEarMesh = new THREE.Mesh(earGeom, bodyMat);
     leftEarMesh.scale.set(1.02, 1.06, 0.88);
-    leftEarMesh.castShadow = !isSoftwareGl;
-    leftEarMesh.receiveShadow = !isSoftwareGl;
     leftEarPivot.add(leftEarMesh);
     bodyTilt.add(leftEarPivot);
 
@@ -321,12 +306,10 @@ export default function AlgorythmBunny3D({
     rightEarPivot.rotation.set(-0.1, 0.08, -0.62);
     const rightEarMesh = new THREE.Mesh(earGeom, bodyMat);
     rightEarMesh.scale.set(1.08, 0.98, 0.88);
-    rightEarMesh.castShadow = !isSoftwareGl;
-    rightEarMesh.receiveShadow = !isSoftwareGl;
     rightEarPivot.add(rightEarMesh);
     bodyTilt.add(rightEarPivot);
 
-    const eyeGeom = new THREE.SphereGeometry(1, 32, 24);
+    const eyeGeom = new THREE.SphereGeometry(1, 28, 20);
 
     const leftEye = new THREE.Mesh(eyeGeom, eyeMat);
     leftEye.scale.set(0.085, 0.132, 0.065);
@@ -340,10 +323,21 @@ export default function AlgorythmBunny3D({
     rightEye.rotation.set(-0.14, -0.08, 0.0);
     bodyTilt.add(rightEye);
 
-    const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const reduceMotionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let prefersReducedMotion = reduceMotionQuery?.matches ?? false;
+    const onMotionPrefChange = (e: MediaQueryListEvent) => {
+      prefersReducedMotion = e.matches;
+      wakeLoop();
+    };
+    reduceMotionQuery?.addEventListener?.('change', onMotionPrefChange);
+
+    // Pre-allocated state outside loop (no allocations per frame)
+    let disposed = false;
     let rafId = 0;
+    let paceTimerId = 0;
     let elapsed = 0;
     let lastTime = performance.now();
+    let lastRenderTime = 0;
     let solvedPhase = 0;
     let nudgePhase = 0;
     let blinkTimer = 2.6;
@@ -362,39 +356,40 @@ export default function AlgorythmBunny3D({
     let curLeftEarX = -0.06;
     let curRightEarX = -0.1;
 
-    const handleContextLost = (e: Event) => {
-      e.preventDefault();
-      cancelAnimationFrame(rafId);
-      setWebglError(true);
-    };
-    renderer.domElement.addEventListener('webglcontextlost', handleContextLost, false);
+    const pixelSink = new Uint8Array(4);
 
-    const onResize = () => {
-      const w = container.clientWidth || window.innerWidth;
-      const h = container.clientHeight || window.innerHeight;
-      const aspect = w / Math.max(1, h);
-      camera.aspect = aspect;
-      camera.updateProjectionMatrix();
-      camera.position.copy(getFramedCameraPosition(aspect, embedded));
-      controls.target.copy(DEFAULT_TARGET);
-      controls.update();
-      renderer.setSize(w, h);
-    };
-    const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
-    resizeObserver?.observe(container);
-    window.addEventListener('resize', onResize);
-
-    const animate = (now: number) => {
-      rafId = requestAnimationFrame(animate);
-      // Pause motion gracefully when tab is hidden
-      if (document.hidden) {
-        lastTime = now;
-        return;
+    // Wait for GL draw fence before rescheduling under software WebGL (avoids UI stall)
+    const afterDraw = (done: () => void) => {
+      const gl2 = gl as WebGL2RenderingContext;
+      if (typeof gl2.fenceSync === 'function') {
+        const sync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl2.flush();
+        if (!sync) {
+          done();
+          return;
+        }
+        const poll = () => {
+          if (disposed) {
+            gl2.deleteSync(sync);
+            return;
+          }
+          const state = gl2.getSyncParameter(sync, gl2.SYNC_STATUS);
+          if (state === gl2.SIGNALED || state === null) {
+            gl2.deleteSync(sync);
+            done();
+          } else {
+            paceTimerId = window.setTimeout(poll, 8);
+          }
+        };
+        paceTimerId = window.setTimeout(poll, 0);
+      } else {
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixelSink);
+        done();
       }
+    };
 
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
-      lastTime = now;
-      elapsed += prefersReducedMotion ? dt * 0.25 : dt;
+    const updateFramePose = (dt: number) => {
+      elapsed += prefersReducedMotion ? dt * 0.2 : dt;
 
       const activeMood = moodRef.current;
       if (activeMood !== prevMood) {
@@ -425,17 +420,28 @@ export default function AlgorythmBunny3D({
       let targetLEX = -0.06;
       let targetREX = -0.1;
 
-      if (activeMood === 'waiting') {
+      if (prefersReducedMotion) {
+        // Calm minimal pose for reduced motion (still breathes/blinks softly via eyes).
+        if (activeMood === 'thinking') {
+          targetRZ = 0.08;
+        } else if (activeMood === 'solved') {
+          targetY = 0.04;
+          targetSY = 1.02;
+        } else if (activeMood === 'nudge') {
+          targetRX = 0.08;
+        }
+      } else if (activeMood === 'waiting') {
         const breath = Math.sin(elapsed * 2.1);
+        targetY = 0.025 + Math.sin(elapsed * 1.35) * 0.025;
         targetSY = 1 + breath * 0.028;
         targetSX = 1 - breath * 0.018;
         targetSZ = 1 - breath * 0.016;
-        targetRZ = Math.sin(elapsed * 0.95) * 0.025;
-        targetLEZ = -0.34 + Math.sin(elapsed * 1.6) * 0.035;
-        targetREZ = -0.62 + Math.sin(elapsed * 1.6 + 0.5) * 0.04;
+        targetRZ = Math.sin(elapsed * 0.95) * 0.026;
+        targetLEZ = -0.34 + Math.sin(elapsed * 1.6) * 0.036;
+        targetREZ = -0.62 + Math.sin(elapsed * 1.6 + 0.5) * 0.042;
       } else if (activeMood === 'thinking') {
         const drift = Math.sin(elapsed * 1.35);
-        targetY = 0.06 + Math.sin(elapsed * 1.8) * 0.035;
+        targetY = 0.07 + Math.sin(elapsed * 1.8) * 0.032;
         targetRZ = 0.13 + drift * 0.03;
         targetRY = -0.14 + Math.cos(elapsed * 0.9) * 0.06;
         targetRX = -0.05;
@@ -445,14 +451,15 @@ export default function AlgorythmBunny3D({
         targetLEZ = -0.22 + Math.sin(elapsed * 1.1) * 0.06;
         targetREZ = -0.45 + Math.cos(elapsed * 1.1) * 0.07;
       } else if (activeMood === 'solved') {
-        solvedPhase += dt * 4.4;
+        solvedPhase += dt * 4.5;
         const hopCycle = Math.sin(solvedPhase);
         const hopHeight = Math.max(0, hopCycle);
-        targetY = Math.pow(hopHeight, 0.85) * 0.42;
+        // Peak height tuned to 0.28 so ear tips never clip the frame even while hopping.
+        targetY = Math.pow(hopHeight, 0.85) * 0.28;
         const squash =
           hopHeight > 0.02
-            ? 1 + hopHeight * 0.075
-            : 1 - Math.abs(Math.min(0, hopCycle)) * 0.095;
+            ? 1 + hopHeight * 0.055
+            : 1 - Math.abs(Math.min(0, hopCycle)) * 0.075;
         targetSY = squash;
         targetSX = 1 / Math.sqrt(squash);
         targetSZ = 1 / Math.sqrt(squash);
@@ -460,8 +467,8 @@ export default function AlgorythmBunny3D({
         targetRY = Math.sin(solvedPhase * 0.5) * 0.12;
         targetLEZ = -0.24 + Math.sin(solvedPhase * 2.0) * 0.16;
         targetREZ = -0.48 + Math.sin(solvedPhase * 2.0 + 0.4) * 0.2;
-        targetLEX = -0.02 + hopHeight * 0.12;
-        targetREX = -0.04 + hopHeight * 0.12;
+        targetLEX = -0.02 + hopHeight * 0.11;
+        targetREX = -0.04 + hopHeight * 0.11;
       } else if (activeMood === 'nudge') {
         nudgePhase += dt * 3.1;
         const beat = nudgePhase % (Math.PI * 2);
@@ -471,8 +478,8 @@ export default function AlgorythmBunny3D({
             : beat > 1.55 && beat < 2.8
               ? Math.sin(((beat - 1.55) / 1.25) * Math.PI) * 0.85
               : 0;
-        targetRX = pulse * 0.16;
-        targetY = pulse * 0.06;
+        targetRX = pulse * 0.15;
+        targetY = 0.02 + pulse * 0.06;
         targetSY = 1 + pulse * 0.04;
         targetSX = 1 - pulse * 0.02;
         targetSZ = 1 + pulse * 0.025;
@@ -507,22 +514,126 @@ export default function AlgorythmBunny3D({
       leftEye.scale.y = 0.132 * eyeOpenScale;
       rightEye.scale.y = 0.136 * eyeOpenScale;
 
-      const airRatio = THREE.MathUtils.clamp(curY / 0.65, 0, 1);
-      shadowMesh.scale.setScalar(1 - airRatio * 0.36);
-      shadowMat.opacity = 0.94 - airRatio * 0.45;
+      const airRatio = THREE.MathUtils.clamp(curY / 0.5, 0, 1);
+      shadowMesh.scale.setScalar(1 - airRatio * 0.34);
+      shadowMat.opacity = 0.88 - airRatio * 0.42;
       shadowMesh.position.x = 0.05 + curRotZ * -0.18;
       shadowMesh.position.z = 0.04 + curRotX * 0.25;
-
-      controls.update();
-      renderer.render(scene, camera);
     };
 
-    rafId = requestAnimationFrame(animate);
+    const getMinFrameIntervalMs = (): number => {
+      const m = modeRef.current;
+      const isSmall = m === 'compact' || m === 'header';
+      if (prefersReducedMotion) return 220;
+      if (isSmall) return isSoftwareGl ? 180 : 66; // ~15 FPS on GPU when small
+      return isSoftwareGl ? 50 : 0; // full smooth rate on GPU when large/preview
+    };
+
+    const applyReframe = () => {
+      const w = Math.max(1, container.clientWidth || 128);
+      const h = Math.max(1, container.clientHeight || 128);
+      const aspect = w / h;
+      const framing = computeBunnyFraming(aspect, modeRef.current);
+      camera.aspect = aspect;
+      camera.updateProjectionMatrix();
+      camera.position.set(framing.targetX, framing.cameraY, framing.distance);
+      controls.target.set(framing.targetX, framing.targetY, 0);
+      controls.update();
+      renderer.setSize(w, h, true);
+      renderer.domElement.style.pointerEvents = allowOrbitRef.current ? 'auto' : 'none';
+      renderer.render(scene, camera);
+    };
+    reframeFnRef.current = applyReframe;
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(paceTimerId);
+      setWebglError(true);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost, false);
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(applyReframe) : null;
+    resizeObserver?.observe(container);
+    window.addEventListener('resize', applyReframe);
+
+    const scheduleNext = () => {
+      if (disposed || document.hidden) return;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (disposed || document.hidden) {
+        lastTime = now;
+        return;
+      }
+
+      const minInterval = getMinFrameIntervalMs();
+      if (minInterval > 0 && lastRenderTime > 0 && now - lastRenderTime < minInterval) {
+        scheduleNext();
+        return;
+      }
+
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+      lastRenderTime = now;
+
+      updateFramePose(dt);
+      if (allowOrbitRef.current) {
+        controls.update();
+      }
+      renderer.render(scene, camera);
+
+      if (isSoftwareGl) {
+        afterDraw(() => {
+          const restMs = modeRef.current === 'compact' || modeRef.current === 'header' ? 140 : 16;
+          paceTimerId = window.setTimeout(scheduleNext, restMs);
+        });
+      } else {
+        scheduleNext();
+      }
+    };
+
+    const wakeLoop = () => {
+      if (disposed || document.hidden) return;
+      if (!rafId) {
+        lastTime = performance.now();
+        lastRenderTime = 0;
+        scheduleNext();
+      }
+    };
+    wakeLoopRef.current = wakeLoop;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        window.clearTimeout(paceTimerId);
+      } else {
+        wakeLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    // Draw first frame immediately so there's zero blank flash.
+    updateFramePose(0.016);
+    renderer.render(scene, camera);
+    scheduleNext();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      reframeFnRef.current = null;
+      wakeLoopRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
+      window.clearTimeout(paceTimerId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      reduceMotionQuery?.removeEventListener?.('change', onMotionPrefChange);
       resizeObserver?.disconnect();
-      window.removeEventListener('resize', onResize);
+      window.removeEventListener('resize', applyReframe);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       controls.dispose();
       envTarget.dispose();
@@ -533,28 +644,24 @@ export default function AlgorythmBunny3D({
       bodyGeom.dispose();
       earGeom.dispose();
       eyeGeom.dispose();
-      floorGeom.dispose();
       shadowGeom.dispose();
       bodyMat.dispose();
       eyeMat.dispose();
-      floorMat.dispose();
       shadowMat.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [embedded]);
+  }, []);
 
   if (webglError) {
     return (
-      <div
-        className={`flex h-full w-full items-center justify-center bg-[#FBE9DA] p-4 ${className}`}
-      >
+      <div className={`flex h-full w-full items-center justify-center p-1 ${className}`}>
         <img
           src="/icon.svg"
           alt="Algorythm bunny"
-          className="h-28 w-28 rounded-2xl"
+          className="h-full max-h-28 w-full max-w-28 object-contain"
         />
       </div>
     );

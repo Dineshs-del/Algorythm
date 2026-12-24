@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { computeIdleStatus, containsLikelySecret } from './algorythm.ts';
 import type { CoachStore } from './db-interface.ts';
 import {
   computeProgress,
@@ -10,8 +11,17 @@ import {
   swapAssignedProblem,
 } from './planner.ts';
 import { resolveTopicSlug } from './seed.ts';
-import { getIstDateKey } from './timezone.ts';
-import type { SyncResult, ToolName } from './types.ts';
+import { addDays, getIstDateKey, getWeekStartIst } from './timezone.ts';
+import type { LearnerNoteCategory, SyncResult, ToolName } from './types.ts';
+
+function makeNoteId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `note_${globalThis.crypto.randomUUID()}`;
+  }
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  return `note_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
 
 export interface ToolDefinition {
   name: ToolName;
@@ -135,6 +145,111 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       properties: {},
     },
     zodSchema: z.object({}),
+    mutates: true,
+  },
+  {
+    name: 'save_learner_note',
+    description: 'Save a short learner note about a goal, weak spot, or why the user got stuck. Never store passwords, cookies, API keys, or tokens.',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          enum: ['goal', 'weak_spot', 'stuck_reason', 'general'],
+          description: 'Category of the note.',
+        },
+        content: {
+          type: 'string',
+          description: 'Short factual note (max 500 characters). No secrets.',
+        },
+        topic: {
+          type: 'string',
+          description: 'Optional topic or pattern label, e.g. "sliding window" or "graphs".',
+        },
+      },
+      required: ['category', 'content'],
+    },
+    zodSchema: z.object({
+      category: z.enum(['goal', 'weak_spot', 'stuck_reason', 'general']),
+      content: z.string().min(1).max(500),
+      topic: z.string().max(80).optional(),
+    }),
+    mutates: true,
+  },
+  {
+    name: 'list_learner_notes',
+    description: 'Read saved learner notes (goals, weak spots, stuck reasons).',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          enum: ['goal', 'weak_spot', 'stuck_reason', 'general'],
+          description: 'Optional category filter.',
+        },
+      },
+    },
+    zodSchema: z.object({
+      category: z.enum(['goal', 'weak_spot', 'stuck_reason', 'general']).optional(),
+    }),
+    mutates: false,
+  },
+  {
+    name: 'delete_learner_note',
+    description: 'Delete a saved learner note by its ID.',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'string',
+          description: 'The ID of the learner note to delete.',
+        },
+      },
+      required: ['id'],
+    },
+    zodSchema: z.object({
+      id: z.string().min(1).max(120),
+    }),
+    mutates: true,
+  },
+  {
+    name: 'log_check_in',
+    description: "Save today's (or a specified IST day's) learning check-in—what the user learned or built, including college or project work. Counts as an active study day.",
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        summary: {
+          type: 'string',
+          description: 'Short summary of what was learned or built today (max 500 chars). No secrets.',
+        },
+        dateKey: {
+          type: 'string',
+          description: 'Optional IST date YYYY-MM-DD (defaults to today).',
+        },
+      },
+      required: ['summary'],
+    },
+    zodSchema: z.object({
+      summary: z.string().min(1).max(500),
+      dateKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    }),
+    mutates: true,
+  },
+  {
+    name: 'use_skip_day',
+    description: "Use this week's one excused Skip day (IST Monday–Sunday) so today does not count as idle.",
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          description: 'Optional short reason (e.g. exam, travel, rest).',
+        },
+      },
+    },
+    zodSchema: z.object({
+      reason: z.string().max(240).optional(),
+    }),
     mutates: true,
   },
 ];
@@ -327,7 +442,23 @@ export async function executeCoachTool(
       }
 
       case 'get_progress': {
-        const progress = await computeProgress(ctx.store, todayKey);
+        const [progress, settings, syncLogs, acceptedTs, checkIns, todayItems] = await Promise.all([
+          computeProgress(ctx.store, todayKey),
+          ctx.store.getSettings(),
+          ctx.store.listSyncLogs(1),
+          ctx.store.listAcceptedSubmissionTimestamps(),
+          ctx.store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
+          ensureDailyPlan(ctx.store, todayKey),
+        ]);
+        const idleStatus = computeIdleStatus({
+          todayKey,
+          acceptedTimestamps: acceptedTs,
+          checkIns,
+          settings,
+          latestSync: syncLogs[0] ?? null,
+          pendingAssignments: todayItems,
+          weekTopicName: progress.weekPlan.topicName,
+        });
         return {
           ok: true,
           data: {
@@ -336,6 +467,8 @@ export async function executeCoachTool(
             totals: progress.totals,
             streakDays: progress.streakDays,
             longestStreakDays: progress.longestStreakDays,
+            idleStatus,
+            recentCheckIns: checkIns.slice(0, 7),
             weakAreas: progress.weakAreas,
             revisionsDueCount: progress.revisionsDue.length,
             topTopics: progress.topics.map((t) => ({
@@ -362,6 +495,133 @@ export async function executeCoachTool(
                 ? `Synced LeetCode: recorded ${sync.failedAttemptSlugs.length} attempted problem(s)`
                 : undefined
             : undefined,
+        };
+      }
+
+      case 'save_learner_note': {
+        const { category, content, topic } = parsed.data as {
+          category: LearnerNoteCategory;
+          content: string;
+          topic?: string;
+        };
+        const clean = content.trim();
+        if (containsLikelySecret(clean) || (topic && containsLikelySecret(topic))) {
+          return {
+            ok: false,
+            data: { error: "I can't save passwords, tokens, cookies, or API keys in learner notes." },
+            summary: 'Blocked secret from being saved in learner notes',
+          };
+        }
+        const now = new Date().toISOString();
+        const note = {
+          id: makeNoteId(),
+          category,
+          content: clean,
+          topic: topic?.trim() || null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await ctx.store.upsertLearnerNote(note);
+        return {
+          ok: true,
+          data: note,
+          summary: `Saved ${category.replace('_', ' ')} note`,
+          changedEntity: `Saved note (${category.replace('_', ' ')})`,
+        };
+      }
+
+      case 'list_learner_notes': {
+        const { category } = parsed.data as { category?: LearnerNoteCategory };
+        const all = await ctx.store.listLearnerNotes(50);
+        const notes = category ? all.filter((n) => n.category === category) : all;
+        return {
+          ok: true,
+          data: { notes },
+          summary: `Loaded ${notes.length} learner note(s)`,
+        };
+      }
+
+      case 'delete_learner_note': {
+        const { id } = parsed.data as { id: string };
+        const deleted = await ctx.store.deleteLearnerNote(id);
+        return {
+          ok: deleted,
+          data: { id, deleted },
+          summary: deleted ? 'Deleted learner note' : `No learner note found with id "${id}"`,
+          changedEntity: deleted ? 'Deleted a learner note' : undefined,
+        };
+      }
+
+      case 'log_check_in': {
+        const { summary, dateKey } = parsed.data as { summary: string; dateKey?: string };
+        const clean = summary.trim();
+        if (containsLikelySecret(clean)) {
+          return {
+            ok: false,
+            data: { error: "I can't save passwords, tokens, cookies, or API keys in a check-in." },
+            summary: 'Blocked secret from being saved in check-in',
+          };
+        }
+        const targetDate = dateKey ?? todayKey;
+        const now = new Date().toISOString();
+        const existing = await ctx.store.getDailyCheckIn(targetDate);
+        const entry = {
+          dateKey: targetDate,
+          kind: 'work' as const,
+          summary: clean,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await ctx.store.upsertDailyCheckIn(entry);
+        return {
+          ok: true,
+          data: entry,
+          summary: `Logged work check-in for ${targetDate}`,
+          changedEntity: `Saved check-in for ${targetDate}`,
+        };
+      }
+
+      case 'use_skip_day': {
+        const { reason } = parsed.data as { reason?: string };
+        const weekStart = getWeekStartIst(todayKey);
+        const weekEnd = addDays(weekStart, 6);
+        const weekCheckIns = await ctx.store.listDailyCheckIns(weekStart, weekEnd);
+        const existingSkip = weekCheckIns.find(
+          (c) => c.kind === 'skip' && c.dateKey !== todayKey
+        );
+        if (existingSkip) {
+          return {
+            ok: false,
+            data: {
+              error: `Weekly skip day already used on ${existingSkip.dateKey}. Only one skip day per week is excused.`,
+              usedOn: existingSkip.dateKey,
+            },
+            summary: `Weekly skip day already used on ${existingSkip.dateKey}`,
+          };
+        }
+        const cleanReason = (reason ?? 'Weekly skip day').trim();
+        if (containsLikelySecret(cleanReason)) {
+          return {
+            ok: false,
+            data: { error: "I can't save secrets in skip day notes." },
+            summary: 'Blocked secret from skip day note',
+          };
+        }
+        const now = new Date().toISOString();
+        const existing = await ctx.store.getDailyCheckIn(todayKey);
+        const entry = {
+          dateKey: todayKey,
+          kind: 'skip' as const,
+          summary: cleanReason,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await ctx.store.upsertDailyCheckIn(entry);
+        return {
+          ok: true,
+          data: entry,
+          summary: `Logged weekly skip day for ${todayKey}`,
+          changedEntity: `Used this week's skip day (${todayKey})`,
         };
       }
     }

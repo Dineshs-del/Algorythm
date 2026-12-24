@@ -6,9 +6,13 @@ import { test } from 'node:test';
 import {
   ALGORYTHM_PROACTIVE_DAILY_CAP,
   buildPatternStruggleSummary,
+  buildWeeklyReview,
   canSendProactiveUpdate,
   composeProactiveMessage,
+  computeIdleStatus,
+  containsLikelySecret,
   isQuietHoursIst,
+  shouldAskSolveExplanation,
 } from '../shared/algorythm.ts';
 import {
   consumeInteractionStream,
@@ -20,7 +24,12 @@ import {
   runFullImportBatchCore,
   runIncrementalSyncCore,
 } from '../shared/leetcode-core.ts';
-import { resolveAiProvider } from '../shared/llm-provider.ts';
+import { createProviderStream, resolveAiProvider } from '../shared/llm-provider.ts';
+import { parseChatMarkdown } from '../shared/markdown.ts';
+import {
+  COACH_SYSTEM_INSTRUCTION,
+  buildCoachSystemInstruction,
+} from '../shared/system-prompt.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -32,6 +41,15 @@ import {
   skipTodayProblems,
   swapAssignedProblem,
 } from '../shared/planner.ts';
+import {
+  AUTO_SYNC_COOLDOWN_MS,
+  BUNNY_FRAME_FOV_DEG,
+  clampBunnyPosition,
+  computeBunnyFraming,
+  computeSafeInsets,
+  shouldAutoSync,
+  snapBunnyToNearestEdge,
+} from '../src/lib/bunny-layout.ts';
 import {
   addDays,
   buildReminderDedupeKey,
@@ -460,6 +478,8 @@ function createCountingD1(): CountingD1 {
   sqlite.exec(schema);
   const schema2 = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0002_algorythm_chat.sql'), 'utf-8');
   sqlite.exec(schema2);
+  const schema3 = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0003_tutor_notes_checkins.sql'), 'utf-8');
+  sqlite.exec(schema3);
   let queryCount = 0;
 
   const makeStmt = (sql: string, params: SQLInputValue[] = []) => {
@@ -917,3 +937,786 @@ test('Algorythm pattern memory, proactive cap, quiet hours, and swappable AI pro
   assert.equal(disabled.kind, 'none');
   assert.equal(disabled.configured, false);
 });
+
+test('System instruction encodes Algorythm voice, safety rules, and 5 style-only examples', () => {
+  const base = COACH_SYSTEM_INSTRUCTION;
+
+  // Voice rules
+  assert.match(base, /1 to 4 short sentences/i);
+  assert.match(base, /Great question/i);
+  assert.match(base, /Certainly/i);
+  assert.match(base, /As an AI/i);
+  assert.match(base, /repeat or paraphrase the user's question/i);
+  assert.match(base, /closing offer/i);
+  assert.match(base, /No markdown headings/i);
+  assert.match(base, /no tables/i);
+  assert.match(base, /tool names.*model names.*JSON/i);
+  assert.match(base, /do not know/i);
+  assert.match(base, /at most one concrete next step or one short question/i);
+
+  // Preserved operating rules
+  assert.match(base, /No invented status/i);
+  assert.match(base, /Read before changing/i);
+  assert.match(base, /Confirm before replacing a whole week/i);
+  assert.match(base, /Hints one step at a time/i);
+  assert.match(base, /Read-only LeetCode/i);
+  assert.match(base, /Say what changed/i);
+
+  // 5 style-only examples
+  assert.match(base, /Style examples only/i);
+  for (const label of ['Example 1 (plan):', 'Example 2 (progress):', 'Example 3 (hint):', 'Example 4 (low energy):', 'Example 5 (solved):']) {
+    assert.ok(base.includes(label), `Missing style example: ${label}`);
+  }
+  assert.match(base, /I don't feel like it/i);
+
+  // Learner memory injection
+  assert.equal(buildCoachSystemInstruction('   '), base);
+  const withMem = buildCoachSystemInstruction('Sliding Window: 2 failed tries');
+  assert.ok(withMem.startsWith(base));
+  assert.ok(withMem.includes('Sliding Window: 2 failed tries'));
+});
+
+test('All providers receive Algorythm system instruction and empty replies avoid robotic closing', async () => {
+  const store = await makeTestStore();
+  await store.upsertSolvedRecord({
+    slug: 'valid-anagram',
+    status: 'attempted',
+    firstAcceptedAt: null,
+    lastAcceptedAt: null,
+    failedAttempts: 2,
+    lastFailedAt: '2026-12-21T10:00:00.000Z',
+    updatedAt: '2026-12-21T10:00:00.000Z',
+  });
+
+  // Verify runCoachAgentTurn passes system instruction with practice memory and uses clean fallback
+  let capturedPrompt = '';
+  const fallbackMsg = await runCoachAgentTurn({
+    store,
+    runSync: async () => ({
+      ok: false,
+      status: 'not_configured',
+      mode: 'manual',
+      fetchedCount: 0,
+      solvedCount: 0,
+      newlyMarkedSolved: [],
+      failedAttemptSlugs: [],
+      hasMore: false,
+      cursorSkip: 0,
+      message: 'not configured',
+    }),
+    userMessage: 'Hey',
+    createStream: async ({ systemInstruction }) => {
+      capturedPrompt = systemInstruction;
+      return fakeStream([{ event_type: 'interaction.completed' }]);
+    },
+    callbacks: {},
+  });
+  assert.ok(capturedPrompt.includes('You are Algorythm'));
+  assert.ok(capturedPrompt.includes('2 failed tries'));
+  assert.doesNotMatch(fallbackMsg.content, /Let me know what you want to check next/i);
+
+  // Verify OpenAI-compatible provider sends the exact system instruction and streams text
+  const realFetch = globalThis.fetch;
+  const capturedBodies: Array<{ messages?: Array<{ role: string; content: string }> }> = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    capturedBodies.push(JSON.parse(String(init?.body ?? '{}')));
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"**Ready** to start."}}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(sse));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const provider = resolveAiProvider({
+      AI_PROVIDER: 'openai_compatible',
+      AI_API_KEY: 'sk-test',
+      AI_BASE_URL: 'https://example.invalid/v1',
+      AI_MODEL: 'test-model',
+    });
+    const stream = await createProviderStream(provider, {
+      input: [{ type: 'user_input', content: [{ type: 'text', text: 'Plan?' }] }],
+      systemInstruction: capturedPrompt,
+      tools: [],
+    });
+    const turn = await consumeInteractionStream(stream);
+    assert.equal(turn.text, '**Ready** to start.');
+    assert.equal(capturedBodies.length, 1);
+    assert.equal(capturedBodies[0].messages?.[0]?.role, 'system');
+    assert.equal(capturedBodies[0].messages?.[0]?.content, capturedPrompt);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // Verify disabled provider rejects cleanly
+  const off = resolveAiProvider({ AI_PROVIDER: 'none' });
+  await assert.rejects(
+    () =>
+      createProviderStream(off, {
+        input: [],
+        systemInstruction: capturedPrompt,
+        tools: [],
+      }),
+    /No AI model is configured/i
+  );
+  store.close();
+});
+
+test('Safe chat markdown parser handles bold, lists, code blocks, streaming partials, and XSS', () => {
+  // Finalized mixed markdown
+  const md = [
+    'Start with **Use `HashMap` here** and aim for `O(n)`.',
+    '',
+    '- Step one',
+    '* Step two',
+    '',
+    '1. First check',
+    '2. Second check',
+    '',
+    '```ts',
+    'const x = "**not bold**";',
+    '```',
+  ].join('\n');
+
+  const blocks = parseChatMarkdown(md);
+  assert.equal(blocks.length, 4);
+  assert.equal(blocks[0].type, 'paragraph');
+  if (blocks[0].type === 'paragraph') {
+    assert.equal(blocks[0].children[1].type, 'bold');
+    if (blocks[0].children[1].type === 'bold') {
+      assert.deepEqual(blocks[0].children[1].children, [
+        { type: 'text', text: 'Use ' },
+        { type: 'code', text: 'HashMap' },
+        { type: 'text', text: ' here' },
+      ]);
+    }
+    assert.deepEqual(blocks[0].children[3], { type: 'code', text: 'O(n)' });
+  }
+  assert.equal(blocks[1].type, 'unordered_list');
+  if (blocks[1].type === 'unordered_list') assert.equal(blocks[1].items.length, 2);
+  assert.equal(blocks[2].type, 'ordered_list');
+  if (blocks[2].type === 'ordered_list') assert.equal(blocks[2].items.length, 2);
+  assert.equal(blocks[3].type, 'code_block');
+  if (blocks[3].type === 'code_block') {
+    assert.equal(blocks[3].language, 'ts');
+    assert.equal(blocks[3].closed, true);
+    assert.equal(blocks[3].code, 'const x = "**not bold**";');
+  }
+
+  // XSS payloads remain plain text nodes
+  const xss = parseChatMarkdown('<script>alert(1)</script> and <img src=x onerror=alert(2)>');
+  assert.equal(xss.length, 1);
+  assert.equal(xss[0].type, 'paragraph');
+  if (xss[0].type === 'paragraph') {
+    assert.deepEqual(xss[0].children, [
+      { type: 'text', text: '<script>alert(1)</script> and <img src=x onerror=alert(2)>' },
+    ]);
+  }
+
+  // Streaming partials render cleanly without flashing raw markers
+  const streamingFence = parseChatMarkdown('Try this:\n```py\nprint(1)', { streaming: true });
+  assert.equal(streamingFence.length, 2);
+  assert.equal(streamingFence[1].type, 'code_block');
+  if (streamingFence[1].type === 'code_block') {
+    assert.equal(streamingFence[1].language, 'py');
+    assert.equal(streamingFence[1].closed, false);
+    assert.equal(streamingFence[1].code, 'print(1)');
+  }
+
+  const streamingInline = parseChatMarkdown('Use **sliding win', { streaming: true });
+  assert.equal(streamingInline[0].type, 'paragraph');
+  if (streamingInline[0].type === 'paragraph') {
+    assert.deepEqual(streamingInline[0].children[1], {
+      type: 'bold',
+      children: [{ type: 'text', text: 'sliding win' }],
+    });
+  }
+
+  const streamingHalfClose = parseChatMarkdown('Check **edge*', { streaming: true });
+  if (streamingHalfClose[0].type === 'paragraph') {
+    assert.deepEqual(streamingHalfClose[0].children[1], {
+      type: 'bold',
+      children: [{ type: 'text', text: 'edge' }],
+    });
+  }
+
+  const streamingCode = parseChatMarkdown('Run `seen.add(x)', { streaming: true });
+  if (streamingCode[0].type === 'paragraph') {
+    assert.deepEqual(streamingCode[0].children[1], { type: 'code', text: 'seen.add(x)' });
+  }
+
+  // Non-streaming unmatched markers remain literal text
+  const literal = parseChatMarkdown('Literal **stars and `tick');
+  if (literal[0].type === 'paragraph') {
+    assert.deepEqual(literal[0].children, [{ type: 'text', text: 'Literal **stars and `tick' }]);
+  }
+});
+
+test('Idle-day tiers, IST day boundaries, stale sync safety, and weekly skip allowance', async () => {
+  const freshSettings = {
+    authWarning: null,
+    lastSuccessfulSyncAt: '2026-12-24T04:00:00.000Z', // 09:30 IST
+  };
+  const now = new Date('2026-12-24T04:30:00.000Z'); // 2026-12-24 10:00 IST
+  const pending = [
+    {
+      id: 'asgn_1',
+      dateKey: '2026-12-24',
+      slug: 'valid-anagram',
+      source: 'new' as const,
+      status: 'pending' as const,
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: '2026-12-24T02:30:00.000Z',
+      completedAt: null,
+      position: 0,
+      notes: null,
+      problem: {
+        slug: 'valid-anagram',
+        frontendId: 242,
+        title: 'Valid Anagram',
+        difficulty: 'Easy' as const,
+        topicTags: ['string'],
+        paidOnly: false,
+        curatedTopic: 'strings',
+        curatedPattern: 'Frequency Counting',
+        curatedOrder: 1,
+        validatedAt: null,
+      },
+    },
+  ];
+
+  // 1. Tier 0: accepted submission after midnight IST (2026-12-23T19:00Z === 2026-12-24 00:30 IST!)
+  const t0 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-23T19:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t0.idleDays, 0);
+  assert.equal(t0.tier, 'normal');
+  assert.equal(t0.lastActiveDate, '2026-12-24');
+
+  // 2. Tier 1: accepted submission just before midnight IST (2026-12-23T18:20Z === 2026-12-23 23:50 IST)
+  const t1 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-23T18:20:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t1.idleDays, 1);
+  assert.equal(t1.tier, 'normal');
+  assert.equal(t1.lastActiveDate, '2026-12-23');
+  const m1 = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'], idleStatus: t1 });
+  assert.equal(m1.mood, 'waiting');
+
+  // 3. Tier 2-3 (gentle)
+  const t2 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-22T10:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t2.idleDays, 2);
+  assert.equal(t2.tier, 'gentle');
+  const m2 = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'], idleStatus: t2 });
+  assert.equal(m2.mood, 'nudge');
+  assert.match(m2.chatText, /Two quiet days\. One easy problem today\?/);
+
+  const t3 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-21T10:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t3.idleDays, 3);
+  assert.equal(t3.tier, 'gentle');
+
+  // 4. Tier 4-6 (firm and direct — names exact days + specific problem)
+  const t4 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-20T10:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t4.idleDays, 4);
+  assert.equal(t4.tier, 'firm');
+  const m4 = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'], idleStatus: t4 });
+  assert.match(m4.chatText, /4 days/);
+  assert.match(m4.chatText, /Valid Anagram/);
+
+  const t6 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-18T10:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t6.idleDays, 6);
+  assert.equal(t6.tier, 'firm');
+
+  // 5. Tier 7+ (blunt — plainly says lazy + cost to plan, no insults)
+  const t8 = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-16T10:00:00.000Z'],
+    checkIns: [],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(t8.idleDays, 8);
+  assert.equal(t8.tier, 'blunt');
+  const m8 = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'], idleStatus: t8 });
+  assert.match(m8.chatText, /being lazy/i);
+  assert.match(m8.chatText, /8 days/);
+  assert.match(m8.chatText, /Strings/);
+  assert.match(m8.chatText, /Valid Anagram/);
+
+  // 6. Work check-in breaks idle streak (even without LeetCode solves)
+  const withWorkCheckIn = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-16T10:00:00.000Z'],
+    checkIns: [
+      {
+        dateKey: '2026-12-23',
+        kind: 'work',
+        summary: 'Built OS scheduler lab for college',
+        createdAt: '2026-12-23T16:00:00.000Z',
+        updatedAt: '2026-12-23T16:00:00.000Z',
+      },
+    ],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(withWorkCheckIn.idleDays, 1);
+  assert.equal(withWorkCheckIn.tier, 'normal');
+
+  // 7. Weekly skip allowance: 1 excused per IST week; 2nd in same week counts as idle
+  const withOneSkip = computeIdleStatus({
+    todayKey: '2026-12-24', // Thursday
+    now,
+    acceptedTimestamps: ['2026-12-21T10:00:00.000Z'], // Monday (active)
+    checkIns: [
+      {
+        dateKey: '2026-12-22', // Tuesday (skip #1 in week of Dec 21)
+        kind: 'skip',
+        summary: 'Exam prep',
+        createdAt: '2026-12-22T10:00:00.000Z',
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      },
+    ],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(withOneSkip.idleDays, 2); // Wed + Thu quiet; Tue excused!
+  assert.deepEqual(withOneSkip.skipDaysExcused, ['2026-12-22']);
+  assert.equal(withOneSkip.skipDayUsedThisWeek, true);
+
+  const withTwoSkips = computeIdleStatus({
+    todayKey: '2026-12-24', // Thursday
+    now,
+    acceptedTimestamps: ['2026-12-21T10:00:00.000Z'], // Monday
+    checkIns: [
+      {
+        dateKey: '2026-12-22', // Tuesday skip #1
+        kind: 'skip',
+        summary: 'Exam prep',
+        createdAt: '2026-12-22T10:00:00.000Z',
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      },
+      {
+        dateKey: '2026-12-23', // Wednesday skip #2 (same week — NOT excused!)
+        kind: 'skip',
+        summary: 'Rest again',
+        createdAt: '2026-12-23T10:00:00.000Z',
+        updatedAt: '2026-12-23T10:00:00.000Z',
+      },
+    ],
+    settings: freshSettings,
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  // Walk backwards: Thu(1), Wed(excused=0), Tue(unexcused=+1 => 2), Mon(active) => 2 idle days!
+  assert.equal(withTwoSkips.idleDays, 2);
+
+  // 8. Stale or failing sync: never counts days after last successful sync and never accuses
+  const staleSync = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-16T10:00:00.000Z'],
+    checkIns: [],
+    settings: {
+      authWarning: null,
+      lastSuccessfulSyncAt: '2026-12-17T06:00:00.000Z', // 7 days ago
+    },
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(staleSync.syncStale, true);
+  assert.equal(staleSync.idleDays, 1); // Only Dec 17 counted since last sync; Dec 18..24 NOT counted!
+  assert.equal(staleSync.uncountedDays, 7);
+  assert.equal(staleSync.tier, 'normal'); // Never accuses!
+  const mStale = composeProactiveMessage({ kind: 'morning', topicName: 'Strings', pendingTitles: ['Valid Anagram'], idleStatus: staleSync });
+  assert.doesNotMatch(mStale.chatText, /lazy/i);
+  assert.equal(mStale.mood, 'waiting');
+
+  const failingSync = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: ['2026-12-10T10:00:00.000Z'],
+    checkIns: [],
+    settings: {
+      authWarning: 'Cookie expired',
+      lastSuccessfulSyncAt: '2026-12-24T01:00:00.000Z',
+    },
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(failingSync.syncStale, true);
+  assert.equal(failingSync.tier, 'normal');
+
+  const neverSynced = computeIdleStatus({
+    todayKey: '2026-12-24',
+    now,
+    acceptedTimestamps: [],
+    checkIns: [],
+    settings: { authWarning: null, lastSuccessfulSyncAt: null },
+    pendingAssignments: pending,
+    weekTopicName: 'Strings',
+  });
+  assert.equal(neverSynced.syncStale, true);
+  assert.equal(neverSynced.idleDays, 0);
+  assert.equal(neverSynced.tier, 'normal');
+
+  // Verify the actual second-skip-in-same-week assertion (Thu=1, Wed=excused, Tue=unexcused=>2)
+  assert.equal(withTwoSkips.idleDays, 2);
+});
+
+test('Learner notes CRUD, secret blocking, check-in/skip tools, solve explain cap, and real-data weekly review', async () => {
+  const store = await makeTestStore();
+  const stubSync = async () => ({
+    ok: false,
+    status: 'not_configured' as const,
+    mode: 'manual' as const,
+    fetchedCount: 0,
+    solvedCount: 0,
+    newlyMarkedSolved: [],
+    failedAttemptSlugs: [],
+    hasMore: false,
+    cursorSkip: 0,
+    message: 'not configured',
+  });
+
+  // 1. Secret detection blocks secrets and permits normal study text
+  assert.equal(containsLikelySecret('sk-proj-1234567890abcdef1234567890'), true);
+  assert.equal(containsLikelySecret('LEETCODE_SESSION=abcdef1234567890'), true);
+  assert.equal(containsLikelySecret('my password: supersecretvalue'), true);
+  assert.equal(containsLikelySecret('Got stuck on token parsing edge case in strings'), false);
+
+  const blocked = await executeCoachTool(
+    'save_learner_note',
+    { category: 'general', content: 'api_key=AIzaSyFakeKey12345678901234567890' },
+    { store, runSync: stubSync }
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal((await store.listLearnerNotes()).length, 0);
+
+  // 2. Save, list, and delete learner notes
+  const saved = await executeCoachTool(
+    'save_learner_note',
+    { category: 'weak_spot', content: 'Keep forgetting off-by-one when shrinking window', topic: 'sliding window' },
+    { store, runSync: stubSync }
+  );
+  assert.equal(saved.ok, true);
+  assert.ok(saved.changedEntity);
+  const noteId = (saved.data as { id: string }).id;
+
+  const listed = await executeCoachTool('list_learner_notes', { category: 'weak_spot' }, { store, runSync: stubSync });
+  assert.equal(listed.ok, true);
+  assert.equal((listed.data as { notes: unknown[] }).notes.length, 1);
+
+  const deleted = await executeCoachTool('delete_learner_note', { id: noteId }, { store, runSync: stubSync });
+  assert.equal(deleted.ok, true);
+  assert.equal((await store.listLearnerNotes()).length, 0);
+
+  // 3. Check-in tool saves work (college/project) and skip day enforces 1/week
+  const ci = await executeCoachTool(
+    'log_check_in',
+    { summary: 'Built REST API auth middleware for college project', dateKey: '2026-12-24' },
+    { store, runSync: stubSync }
+  );
+  assert.equal(ci.ok, true);
+  assert.equal((await store.getDailyCheckIn('2026-12-24'))?.kind, 'work');
+
+  const todayKey = getIstDateKey();
+  const skip1 = await executeCoachTool('use_skip_day', { reason: 'University exam' }, { store, runSync: stubSync });
+  assert.equal(skip1.ok, true);
+  // Simulate a previous skip day in the same week -> second skip must be rejected
+  const weekStart = getIstDateKey(new Date(Date.parse(`${todayKey}T00:00:00Z`)));
+  const altDay = addDays(weekStart, 0) === todayKey ? addDays(todayKey, -1) : weekStart;
+  await store.upsertDailyCheckIn({
+    dateKey: altDay,
+    kind: 'skip',
+    summary: 'Earlier skip',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  // Only test rejection if altDay is inside the same IST week
+  const { getWeekStartIst } = await import('../shared/timezone.ts');
+  if (getWeekStartIst(altDay) === getWeekStartIst(todayKey)) {
+    const skip2 = await executeCoachTool('use_skip_day', { reason: 'Another skip' }, { store, runSync: stubSync });
+    assert.equal(skip2.ok, false);
+  }
+
+  // 4. Evening check-in asks about learned/built (college & project) even when all problems are solved
+  const eveMsg = composeProactiveMessage({ kind: 'evening', pendingTitles: [], hasCheckInToday: false });
+  assert.match(eveMsg.chatText, /college|project/i);
+  assert.match(eveMsg.chatText, /learn or build/i);
+
+  // 5. Explain-after-solve happens at most once per IST day
+  assert.equal(
+    shouldAskSolveExplanation([], '2026-12-24', 'longest-substring', { difficulty: 'Medium' }),
+    true
+  );
+  assert.equal(
+    shouldAskSolveExplanation(['solved:2026-12-24:longest-substring:explain'], '2026-12-24', 'two-sum', {
+      difficulty: 'Hard',
+    }),
+    false
+  );
+  const explainPrompt = composeProactiveMessage({
+    kind: 'solved',
+    solvedTitles: ['Valid Anagram'],
+    askExplain: true,
+  });
+  assert.match(explainPrompt.chatText, /approach/i);
+  assert.match(explainPrompt.chatText, /time complexity/i);
+
+  // 6. Real-data weekly review reports improved, avoided, and one focus for next week
+  const review = buildWeeklyReview({
+    weekStart: '2026-12-21',
+    topicName: 'Strings',
+    nextTopicName: 'Sliding Window',
+    weekAssignments: [
+      {
+        id: 'a1',
+        dateKey: '2026-12-21',
+        slug: 'valid-anagram',
+        source: 'new',
+        status: 'solved',
+        carryOverFrom: null,
+        revisionId: null,
+        revisionStage: null,
+        scheduledAt: '2026-12-21T02:30:00.000Z',
+        completedAt: '2026-12-21T08:00:00.000Z',
+        position: 0,
+        notes: null,
+      },
+      {
+        id: 'a2',
+        dateKey: '2026-12-22',
+        slug: 'ransom-note',
+        source: 'new',
+        status: 'pending',
+        carryOverFrom: null,
+        revisionId: null,
+        revisionStage: null,
+        scheduledAt: '2026-12-22T02:30:00.000Z',
+        completedAt: null,
+        position: 1,
+        notes: null,
+      },
+    ],
+    prevWeekAssignments: [],
+    checkIns: [
+      {
+        dateKey: '2026-12-23',
+        kind: 'work',
+        summary: 'College DBMS indexing lab',
+        createdAt: '2026-12-23T15:00:00.000Z',
+        updatedAt: '2026-12-23T15:00:00.000Z',
+      },
+    ],
+  });
+  assert.ok(review.improved.some((line) => line.includes('1/2')));
+  assert.ok(review.improved.some((line) => line.includes('check-in')));
+  assert.ok(review.avoided.some((line) => line.includes('ransom-note')));
+  assert.ok(review.nextFocus.includes('ransom-note'));
+  assert.match(review.summaryText, /Improved:/);
+  assert.match(review.summaryText, /Avoided:/);
+  assert.match(review.summaryText, /Focus for next week:/);
+
+  store.close();
+});
+
+test('Bunny bounding-box framing fits ears and hop across aspect ratios, auto-sync enforces 5m cooldown, and corner clamping respects safe areas', () => {
+  const tanHalfV = Math.tan(((BUNNY_FRAME_FOV_DEG / 2) * Math.PI) / 180);
+  const aspects = [
+    { label: 'mobile hero 118x128', aspect: 118 / 128, mode: 'large' as const },
+    { label: 'desktop hero 216x188', aspect: 216 / 188, mode: 'large' as const },
+    { label: 'chat header 48x48', aspect: 1, mode: 'header' as const },
+    { label: 'corner badge 64x64', aspect: 1, mode: 'compact' as const },
+    { label: 'tall portrait phone', aspect: 390 / 760, mode: 'preview' as const },
+    { label: 'wide desktop strip', aspect: 2.2, mode: 'large' as const },
+  ];
+
+  for (const c of aspects) {
+    const f = computeBunnyFraming(c.aspect, c.mode);
+    // Frustum half-height/half-width at bunny's center plane (z=0)
+    const visibleHalfH = f.distance * tanHalfV;
+    const visibleHalfW = visibleHalfH * c.aspect;
+    const topY = f.targetY + visibleHalfH;
+    const bottomY = f.targetY - visibleHalfH;
+    const leftX = f.targetX - visibleHalfW;
+    const rightX = f.targetX + visibleHalfW;
+
+    // Standing ear peak is ~2.30, solved hop peak is ~2.66; dome+ear width is [-1.08, 1.18]
+    assert.ok(topY >= 2.66, `${c.label}: topY ${topY.toFixed(2)} must clear hop peak 2.66`);
+    assert.ok(bottomY <= -0.05, `${c.label}: bottomY ${bottomY.toFixed(2)} must clear shadow below 0`);
+    assert.ok(leftX <= -1.1, `${c.label}: leftX ${leftX.toFixed(2)} must clear dome left -1.1`);
+    assert.ok(rightX >= 1.2, `${c.label}: rightX ${rightX.toFixed(2)} must clear right ear 1.2`);
+  }
+
+  // Auto-sync 5-minute cooldown & guards
+  const t0 = Date.parse('2026-12-24T10:00:00.000Z');
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0,
+      lastAttemptMs: 0,
+      lastSuccessfulSyncIso: null,
+      isAuthenticated: true,
+      isOnline: true,
+      leetcodeConfigured: true,
+      isSyncing: false,
+    }),
+    true
+  );
+  // Blocked inside 5-minute cooldown from lastAttemptMs
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0 + AUTO_SYNC_COOLDOWN_MS - 1000,
+      lastAttemptMs: t0,
+      lastSuccessfulSyncIso: null,
+      isAuthenticated: true,
+      isOnline: true,
+      leetcodeConfigured: true,
+      isSyncing: false,
+    }),
+    false
+  );
+  // Blocked inside 5-minute cooldown from server lastSuccessfulSyncAt
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0 + AUTO_SYNC_COOLDOWN_MS - 1000,
+      lastAttemptMs: 0,
+      lastSuccessfulSyncIso: '2026-12-24T10:00:00.000Z',
+      isAuthenticated: true,
+      isOnline: true,
+      leetcodeConfigured: true,
+      isSyncing: false,
+    }),
+    false
+  );
+  // Allowed once 5 minutes elapsed
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0 + AUTO_SYNC_COOLDOWN_MS + 1,
+      lastAttemptMs: t0,
+      lastSuccessfulSyncIso: '2026-12-24T10:00:00.000Z',
+      isAuthenticated: true,
+      isOnline: true,
+      leetcodeConfigured: true,
+      isSyncing: false,
+    }),
+    true
+  );
+  // Blocked when offline, unauthenticated, unconfigured, or already syncing
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0 + AUTO_SYNC_COOLDOWN_MS + 1,
+      lastAttemptMs: t0,
+      isAuthenticated: true,
+      isOnline: false,
+      leetcodeConfigured: true,
+      isSyncing: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoSync({
+      nowMs: t0 + AUTO_SYNC_COOLDOWN_MS + 1,
+      lastAttemptMs: t0,
+      isAuthenticated: true,
+      isOnline: true,
+      leetcodeConfigured: true,
+      isSyncing: true,
+    }),
+    false
+  );
+
+  // Corner bunny clamping on 390x760 phone stays clear of top bar (54px) & bottom tabs (62px)
+  const phoneInsets = computeSafeInsets(390, 'today');
+  const clampedPhone = clampBunnyPosition({
+    x: 999,
+    y: 999,
+    size: 64,
+    viewportWidth: 390,
+    viewportHeight: 760,
+    insets: phoneInsets,
+  });
+  assert.ok(clampedPhone.y + 64 <= 760 - 62, 'must clear mobile bottom tab bar');
+  assert.ok(clampedPhone.x + 64 <= 390 - 10, 'must stay within right edge');
+
+  const clampedTop = clampBunnyPosition({
+    x: -50,
+    y: -50,
+    size: 64,
+    viewportWidth: 390,
+    viewportHeight: 760,
+    insets: phoneInsets,
+  });
+  assert.ok(clampedTop.y >= 54, 'must clear mobile top bar');
+  assert.ok(clampedTop.x >= 10, 'must stay within left edge');
+
+  // Desktop clamping stays clear of 248px sidebar
+  const deskInsets = computeSafeInsets(1280, 'progress');
+  const snappedLeft = snapBunnyToNearestEdge({
+    x: 300,
+    size: 76,
+    viewportWidth: 1280,
+    insets: deskInsets,
+  });
+  assert.equal(snappedLeft.side, 'left');
+  assert.ok(snappedLeft.x >= 248, 'desktop left snap must clear sidebar');
+});
+

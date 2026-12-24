@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   CalendarCheck,
@@ -7,19 +7,24 @@ import {
   Settings,
   WifiOff,
 } from 'lucide-react';
+import { getIstMinutesOfDay } from '../shared/timezone.ts';
+import type { AvatarMood, DailyAssignment } from '../shared/types.ts';
 import { AlgorythmBunnyPreview } from './components/AlgorythmBunnyPreview.tsx';
 import { BunnyStaticMark } from './components/AlgorythmBunnySlot.tsx';
 import { ChatView } from './components/ChatView.tsx';
+import { FloatingBunny, type AppScreen } from './components/FloatingBunny.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { TodayView } from './components/TodayView.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { api, type AppSummaryResponse, type AuthStatus } from './lib/api.ts';
+import {
+  AUTO_SYNC_STORAGE_KEY,
+  shouldAutoSync,
+} from './lib/bunny-layout.ts';
 
-type Screen = 'today' | 'chat' | 'progress' | 'settings';
-
-function readInitialScreen(): Screen {
+function readInitialScreen(): AppScreen {
   const param = new URLSearchParams(window.location.search).get('screen');
   if (param === 'chat' || param === 'progress' || param === 'settings' || param === 'today') {
     return param;
@@ -27,7 +32,91 @@ function readInitialScreen(): Screen {
   return 'today';
 }
 
-const NAV_ITEMS: Array<{ id: Screen; label: string; icon: typeof CalendarCheck }> = [
+function readStoredLastSyncMs(): number {
+  try {
+    const raw = window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY);
+    const num = raw ? Number(raw) : 0;
+    return Number.isFinite(num) && num > 0 ? num : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function storeLastSyncMs(ms: number): void {
+  try {
+    window.localStorage.setItem(AUTO_SYNC_STORAGE_KEY, String(ms));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function deriveBuddyState(params: {
+  today: DailyAssignment[];
+  syncing: boolean;
+  recentSolveBoost: boolean;
+  screen: AppScreen;
+  chatMood: AvatarMood;
+}): { mood: AvatarMood; line: string; bubble: string | null } {
+  const { today, syncing, recentSolveBoost, screen, chatMood } = params;
+  const activeItems = today.filter((a) => a.status !== 'skipped');
+  const pendingCount = activeItems.filter((a) => a.status === 'pending').length;
+  const hasCarryOver = activeItems.some((a) => a.status === 'pending' && a.source === 'carry_over');
+  const istMinutes = getIstMinutesOfDay(new Date());
+
+  if (screen === 'chat' && !syncing && !recentSolveBoost) {
+    return {
+      mood: chatMood,
+      line: '',
+      bubble: null,
+    };
+  }
+
+  if (syncing) {
+    return {
+      mood: 'thinking',
+      line: 'Checking your latest LeetCode submissions…',
+      bubble: 'Syncing LeetCode…',
+    };
+  }
+
+  if (recentSolveBoost) {
+    return {
+      mood: 'solved',
+      line: 'Nice solve! Saw your accepted run come through.',
+      bubble: 'Nice solve!',
+    };
+  }
+
+  if (activeItems.length > 0 && pendingCount === 0) {
+    return {
+      mood: 'solved',
+      line: 'All done for today. Take a well-earned breather!',
+      bubble: null,
+    };
+  }
+
+  if (pendingCount > 0 && (istMinutes >= 17 * 60 || hasCarryOver)) {
+    return {
+      mood: 'nudge',
+      line:
+        pendingCount === 1
+          ? 'Just 1 problem left whenever you have a moment.'
+          : `${pendingCount} left on today's list. Ping me for a first hint.`,
+      bubble: pendingCount === 1 ? '1 left today' : `${pendingCount} left today`,
+    };
+  }
+
+  return {
+    mood: 'waiting',
+    line:
+      pendingCount === 0
+        ? "Today's plan is clear. Ask me anything anytime."
+        : `${pendingCount} lined up today. Solve on LeetCode—no rush.`,
+    bubble: null,
+  };
+}
+
+const NAV_ITEMS: Array<{ id: AppScreen; label: string; icon: typeof CalendarCheck }> = [
   { id: 'today', label: 'Today', icon: CalendarCheck },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'progress', label: 'Progress', icon: BarChart3 },
@@ -47,48 +136,81 @@ export default function App() {
 
 function CoachApp() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [screen, setScreen] = useState<Screen>(() => readInitialScreen());
+  const [screen, setScreen] = useState<AppScreen>(() => readInitialScreen());
   const [summary, setSummary] = useState<AppSummaryResponse | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [recentSolveBoost, setRecentSolveBoost] = useState(false);
+  const [chatMood, setChatMood] = useState<AvatarMood>('waiting');
   const [error, setError] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
 
-  const navigate = (next: Screen) => {
+  const todayBunnyAnchorRef = useRef<HTMLDivElement | null>(null);
+  const chatBunnyAnchorRef = useRef<HTMLDivElement | null>(null);
+  const lastSyncAttemptMsRef = useRef<number>(readStoredLastSyncMs());
+  const syncingRef = useRef(false);
+  const solveBoostTimerRef = useRef<number>(0);
+
+  const triggerSolveBoost = useCallback(() => {
+    setRecentSolveBoost(true);
+    if (solveBoostTimerRef.current) {
+      window.clearTimeout(solveBoostTimerRef.current);
+    }
+    solveBoostTimerRef.current = window.setTimeout(() => {
+      setRecentSolveBoost(false);
+      solveBoostTimerRef.current = 0;
+    }, 6500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (solveBoostTimerRef.current) {
+        window.clearTimeout(solveBoostTimerRef.current);
+      }
+    };
+  }, []);
+
+  const navigate = useCallback((next: AppScreen) => {
     setScreen(next);
     const url = new URL(window.location.href);
     url.searchParams.set('screen', next);
     window.history.replaceState({}, '', url.toString());
-  };
-
-  const loadSummary = useCallback(async () => {
-    setLoadingData(true);
-    setError(null);
-    try {
-      const data = await api.summary();
-      setSummary((prev) => {
-        if (prev) {
-          const prevSolved = prev.today.filter((a) => a.status === 'solved').length;
-          const nextSolved = data.today.filter((a) => a.status === 'solved').length;
-          if (nextSolved > prevSolved) {
-            setRecentSolveBoost(true);
-            window.setTimeout(() => setRecentSolveBoost(false), 6500);
-          }
-        }
-        return data;
-      });
-    } catch (err) {
-      const status = (err as { status?: number })?.status;
-      if (status === 401) {
-        setAuth((prev) => (prev ? { ...prev, authenticated: false } : null));
-      } else {
-        setError(err instanceof Error ? err.message : 'Unable to load workspace data.');
-      }
-    } finally {
-      setLoadingData(false);
-    }
   }, []);
+
+  const loadSummary = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = opts?.silent ?? false;
+      if (!silent) {
+        setLoadingData(true);
+        setError(null);
+      }
+      try {
+        const data = await api.summary();
+        setSummary((prev) => {
+          if (prev) {
+            const prevSolved = prev.today.filter((a) => a.status === 'solved').length;
+            const nextSolved = data.today.filter((a) => a.status === 'solved').length;
+            if (nextSolved > prevSolved) {
+              triggerSolveBoost();
+            }
+          }
+          return data;
+        });
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401) {
+          setAuth((prev) => (prev ? { ...prev, authenticated: false } : null));
+        } else if (!silent) {
+          setError(err instanceof Error ? err.message : 'Unable to load workspace data.');
+        }
+      } finally {
+        if (!silent) {
+          setLoadingData(false);
+        }
+      }
+    },
+    [triggerSolveBoost]
+  );
 
   const checkAuth = useCallback(async () => {
     try {
@@ -106,38 +228,95 @@ function CoachApp() {
     void checkAuth();
   }, [checkAuth]);
 
-  // Refresh app view on window focus so updates from another device show cleanly.
-  useEffect(() => {
-    const onFocus = () => {
-      if (auth?.authenticated) {
-        void loadSummary();
+  const handleSyncNow = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = opts?.silent ?? false;
+      if (syncingRef.current) return;
+      syncingRef.current = true;
+      const attemptMs = Date.now();
+      lastSyncAttemptMsRef.current = attemptMs;
+      storeLastSyncMs(attemptMs);
+      setSyncing(true);
+      try {
+        const syncRes = await api.syncNow();
+        if (syncRes.newlyMarkedSolved.length > 0) {
+          triggerSolveBoost();
+        }
+        await loadSummary({ silent });
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Sync failed.');
+        }
+      } finally {
+        syncingRef.current = false;
+        setSyncing(false);
       }
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [auth?.authenticated, loadSummary]);
+    },
+    [loadSummary, triggerSolveBoost]
+  );
 
-  const handleSyncNow = async () => {
-    setSyncing(true);
-    try {
-      const syncRes = await api.syncNow();
-      if (syncRes.newlyMarkedSolved.length > 0) {
-        setRecentSolveBoost(true);
-        window.setTimeout(() => setRecentSolveBoost(false), 6500);
-      }
-      await loadSummary();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sync failed.');
-    } finally {
-      setSyncing(false);
-    }
-  };
+  // When returning to the app, refresh summary and auto-sync LeetCode at most once every 5 minutes
+  // without blocking the screen.
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let debounceTimer = 0;
+
+    const onReturn = () => {
+      if (document.hidden) return;
+      if (debounceTimer) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = 0;
+        if (document.hidden) return;
+        const canSync = shouldAutoSync({
+          nowMs: Date.now(),
+          lastAttemptMs: lastSyncAttemptMsRef.current,
+          lastSuccessfulSyncIso: summary?.settings.lastSuccessfulSyncAt ?? null,
+          isAuthenticated: Boolean(auth?.authenticated),
+          isOnline,
+          leetcodeConfigured: Boolean(summary?.capabilities.leetcodeConfigured),
+          isSyncing: syncingRef.current,
+        });
+        if (canSync) {
+          void handleSyncNow({ silent: true });
+        } else {
+          void loadSummary({ silent: true });
+        }
+      }, 150);
+    };
+
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onReturn);
+    };
+  }, [
+    auth?.authenticated,
+    isOnline,
+    summary?.capabilities.leetcodeConfigured,
+    summary?.settings.lastSuccessfulSyncAt,
+    handleSyncNow,
+    loadSummary,
+  ]);
 
   const handleLogout = async () => {
     await api.logout();
     setSummary(null);
     await checkAuth();
   };
+
+  const buddy = useMemo(
+    () =>
+      deriveBuddyState({
+        today: summary?.today ?? [],
+        syncing,
+        recentSolveBoost,
+        screen,
+        chatMood,
+      }),
+    [summary?.today, syncing, recentSolveBoost, screen, chatMood]
+  );
 
   if (!auth) {
     return (
@@ -219,12 +398,12 @@ function CoachApp() {
       {/* Main shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Compact mobile top bar */}
-        <header className="sticky top-0 z-30 flex h-[54px] items-center justify-between border-b border-[#EBD1B8] bg-[#FFF9F4]/95 px-4 lg:hidden">
+        <header className="sticky top-0 z-30 flex h-[54px] items-center justify-between border-b border-[#EBD1B8] bg-[#FFF9F4] px-4 lg:hidden">
           <span className="inline-flex items-center gap-2 font-display text-base font-bold tracking-tight text-[#3B2112] whitespace-nowrap">
             <BunnyStaticMark className="h-7 w-7 shrink-0 rounded-lg" />
             Algorythm
           </span>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               disabled={syncing}
@@ -244,11 +423,11 @@ function CoachApp() {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-5 pb-24 sm:px-6 lg:px-10 lg:py-8 lg:pb-10">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-3 pb-32 sm:px-6 sm:py-5 lg:px-10 lg:py-8 lg:pb-10">
           {error && (
             <div
               role="alert"
-              className="mb-5 rounded-2xl bg-[#FCECEB] px-4 py-3 text-sm text-[#991B1B] shadow-[0_8px_24px_-14px_rgba(153,27,27,0.25)]"
+              className="mb-4 rounded-2xl bg-[#FCECEB] px-4 py-3 text-sm text-[#991B1B] shadow-[0_8px_24px_-14px_rgba(153,27,27,0.25)]"
             >
               {error}
             </div>
@@ -257,7 +436,7 @@ function CoachApp() {
           {!summary && loadingData ? (
             <div className="space-y-4">
               <div className="h-8 w-48 rounded-2xl bg-[#F2D8C2]" />
-              <div className="h-48 rounded-3xl bg-[#F5DECB]" />
+              <div className="h-36 rounded-3xl bg-[#F5DECB]" />
               <div className="h-36 rounded-3xl bg-[#F5DECB]" />
             </div>
           ) : summary ? (
@@ -265,10 +444,12 @@ function CoachApp() {
               {screen === 'today' && (
                 <TodayView
                   data={summary}
-                  onRefresh={loadSummary}
-                  onSyncNow={handleSyncNow}
+                  buddyMood={buddy.mood}
+                  buddyLine={buddy.line}
+                  bunnyAnchorRef={todayBunnyAnchorRef}
+                  onRefresh={() => loadSummary()}
+                  onSyncNow={() => handleSyncNow()}
                   syncing={syncing}
-                  recentSolveBoost={recentSolveBoost}
                   onOpenChat={() => navigate('chat')}
                   onNavigateSettings={() => navigate('settings')}
                 />
@@ -276,17 +457,19 @@ function CoachApp() {
               {screen === 'chat' && (
                 <ChatView
                   geminiConfigured={summary.capabilities.geminiConfigured}
-                  onDataChanged={loadSummary}
+                  bunnyAnchorRef={chatBunnyAnchorRef}
+                  onMoodChange={setChatMood}
+                  onDataChanged={() => loadSummary()}
                 />
               )}
               {screen === 'progress' && (
-                <ProgressView data={summary} onRefresh={loadSummary} />
+                <ProgressView data={summary} onRefresh={() => loadSummary()} />
               )}
               {screen === 'settings' && (
                 <SettingsView
                   data={summary}
-                  onRefresh={loadSummary}
-                  onSyncNow={handleSyncNow}
+                  onRefresh={() => loadSummary()}
+                  onSyncNow={() => handleSyncNow()}
                   syncing={syncing}
                   onLogout={handleLogout}
                 />
@@ -295,10 +478,22 @@ function CoachApp() {
           ) : null}
         </main>
 
+        {/* Single persistent shared 3D bunny across Today, Chat, Progress, and Settings */}
+        {summary && (
+          <FloatingBunny
+            screen={screen}
+            mood={buddy.mood}
+            bubbleText={buddy.bubble}
+            todayAnchorRef={todayBunnyAnchorRef}
+            chatAnchorRef={chatBunnyAnchorRef}
+            onOpenChat={() => navigate('chat')}
+          />
+        )}
+
         {/* Mobile bottom tab bar */}
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-40 grid h-[62px] grid-cols-4 border-t border-[#EBD1B8] bg-[#FFF9F4]/95 pb-safe lg:hidden"
+          className="fixed bottom-0 left-0 right-0 z-40 grid h-[62px] grid-cols-4 border-t border-[#EBD1B8] bg-[#FFF9F4] pb-safe lg:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;

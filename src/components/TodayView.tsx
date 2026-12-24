@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -9,17 +9,18 @@ import {
   SkipForward,
   SlidersHorizontal,
 } from 'lucide-react';
-import { formatDateKeyShort, getIstMinutesOfDay } from '../../shared/timezone.ts';
+import { formatDateKeyShort } from '../../shared/timezone.ts';
 import type { AvatarMood, DailyAssignment } from '../../shared/types.ts';
 import { api, type AppSummaryResponse } from '../lib/api.ts';
-import { AlgorythmBunnySlot } from './AlgorythmBunnySlot.tsx';
 
 interface TodayViewProps {
   data: AppSummaryResponse;
+  buddyMood: AvatarMood;
+  buddyLine: string;
+  bunnyAnchorRef: React.RefObject<HTMLDivElement | null>;
   onRefresh: () => Promise<void>;
   onSyncNow: () => Promise<void>;
   syncing: boolean;
-  recentSolveBoost: boolean;
   onOpenChat: () => void;
   onNavigateSettings: () => void;
 }
@@ -40,47 +41,14 @@ function sourceLabel(item: DailyAssignment): string {
   return 'New';
 }
 
-function deriveTodayMood(
-  activeItems: DailyAssignment[],
-  pendingCount: number,
-  syncing: boolean,
-  recentSolveBoost: boolean
-): { mood: AvatarMood; line: string } {
-  if (syncing) {
-    return { mood: 'thinking', line: 'Checking your latest LeetCode submissions…' };
-  }
-  if (recentSolveBoost) {
-    return { mood: 'solved', line: 'Nice solve! Saw your accepted run come through.' };
-  }
-  if (activeItems.length > 0 && pendingCount === 0) {
-    return { mood: 'solved', line: 'All done for today. Take a well-earned breather!' };
-  }
-  const hasCarryOver = activeItems.some((a) => a.status === 'pending' && a.source === 'carry_over');
-  const istMinutes = getIstMinutesOfDay(new Date());
-  if (pendingCount > 0 && (istMinutes >= 17 * 60 || hasCarryOver)) {
-    return {
-      mood: 'nudge',
-      line:
-        pendingCount === 1
-          ? 'One gentle nudge—just 1 problem left whenever you have a moment.'
-          : `${pendingCount} left on today's list. Ping me if you want a quick first hint.`,
-    };
-  }
-  return {
-    mood: 'waiting',
-    line:
-      pendingCount === 0
-        ? "Today's plan is clear. Ask me anything whenever you're ready."
-        : `${pendingCount} lined up today. Solve on LeetCode—no rush.`,
-  };
-}
-
 export function TodayView({
   data,
+  buddyMood,
+  buddyLine,
+  bunnyAnchorRef,
   onRefresh,
   onSyncNow,
   syncing,
-  recentSolveBoost,
   onOpenChat,
   onNavigateSettings,
 }: TodayViewProps) {
@@ -91,8 +59,6 @@ export function TodayView({
   const skippedItems = data.today.filter((a) => a.status === 'skipped');
   const pendingCount = activeItems.filter((a) => a.status === 'pending').length;
   const solvedCount = activeItems.filter((a) => a.status === 'solved').length;
-
-  const buddy = deriveTodayMood(activeItems, pendingCount, syncing, recentSolveBoost);
 
   const runAction = async (id: string, action: 'hard' | 'swap' | 'skip') => {
     setBusyId(id);
@@ -135,75 +101,84 @@ export function TodayView({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Page header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p className="text-sm text-[#6E4327]">
+    <div className="space-y-3 sm:space-y-5">
+      {/* Compact page header so the first problem card fits above the fold on 390x760 */}
+      <div className="flex items-center justify-between gap-2 sm:items-end">
+        <div className="min-w-0">
+          <p className="truncate text-xs text-[#6E4327] sm:text-sm">
             {formatDateKeyShort(data.dateKey)}
-            <span className="mx-2 text-[#D8B496]" aria-hidden="true">·</span>
-            Week topic: <span className="font-medium text-[#3B2112]">{data.progress.weekPlan.topicName}</span>
+            <span className="mx-1.5 text-[#D8B496]" aria-hidden="true">·</span>
+            <span className="font-medium text-[#3B2112]">{data.progress.weekPlan.topicName}</span>
           </p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#3B2112] sm:text-3xl">
+          <h1 className="text-xl font-bold tracking-tight text-[#3B2112] sm:mt-0.5 sm:text-3xl">
             Today&apos;s practice
           </h1>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
           {pendingCount > 0 && (
             <button
               type="button"
               disabled={busyId === 'skip-all'}
               onClick={() => void handleSkipAll()}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-4 py-2 text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F7E5D5] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[38px] items-center gap-1 rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-2.5 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F7E5D5] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:gap-1.5 sm:px-4 sm:py-2 sm:text-sm"
             >
-              <SkipForward className="h-4 w-4" aria-hidden="true" />
-              Skip day
+              <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Skip day</span>
+              <span className="sm:hidden">Skip</span>
             </button>
           )}
           <button
             type="button"
             disabled={syncing}
             onClick={() => void onSyncNow()}
-            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.55)] transition-colors hover:bg-[#A63D0A] disabled:opacity-60 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[38px] items-center gap-1 rounded-2xl bg-[#BF490E] px-3 py-1.5 text-xs font-semibold text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.55)] transition-colors hover:bg-[#A63D0A] disabled:opacity-60 whitespace-nowrap sm:min-h-[42px] sm:gap-1.5 sm:px-4 sm:py-2 sm:text-sm"
           >
-            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            {syncing ? 'Syncing…' : 'Sync now'}
+            <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span className="hidden sm:inline">{syncing ? 'Syncing…' : 'Sync now'}</span>
+            <span className="sm:hidden">{syncing ? 'Syncing' : 'Sync'}</span>
           </button>
         </div>
       </div>
 
-      {/* Option A: Algorythm Bunny lives right above the problem cards */}
-      <section className="overflow-hidden rounded-3xl bg-[#FFF9F4] shadow-[0_12px_32px_-16px_rgba(122,62,24,0.18)] sm:grid sm:grid-cols-[240px_1fr] sm:items-center">
-        <div className="relative h-[220px] w-full bg-[#FBE9DA] sm:h-[210px]">
-          <AlgorythmBunnySlot mood={buddy.mood} embedded />
-        </div>
-        <div className="flex flex-col justify-between gap-4 p-5 sm:p-6">
+      {/* Compact horizontal bunny hero — shared 3D canvas docks right over the anchor */}
+      <section
+        aria-label={`Algorythm is ${buddyMood}`}
+        className="grid grid-cols-[118px_1fr] items-center overflow-hidden rounded-3xl bg-[#FFF9F4] shadow-[0_12px_32px_-16px_rgba(122,62,24,0.18)] sm:grid-cols-[216px_1fr]"
+      >
+        <div
+          ref={bunnyAnchorRef}
+          aria-hidden="true"
+          className="h-[128px] w-[118px] bg-gradient-to-b from-[#FCEEE1] to-[#FBE4CF] sm:h-[188px] sm:w-[216px]"
+        />
+        <div className="flex min-w-0 flex-col justify-between gap-2.5 px-3 py-3 sm:gap-4 sm:p-6">
           <div>
-            <p className="text-base font-semibold leading-snug text-[#3B2112] sm:text-lg">
-              {buddy.line}
+            <p className="line-clamp-3 text-sm font-semibold leading-snug text-[#3B2112] sm:text-lg">
+              {buddyLine}
             </p>
-            <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#6E4327] tabular-nums">
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#6E4327] tabular-nums sm:mt-2 sm:gap-x-3 sm:text-xs">
               <span>
-                <strong className="font-semibold text-[#3B2112]">{solvedCount}</strong> of{' '}
-                <strong className="font-semibold text-[#3B2112]">{activeItems.length}</strong> solved
+                <strong className="font-semibold text-[#3B2112]">{solvedCount}</strong>/{activeItems.length} solved
               </span>
               <span aria-hidden="true" className="text-[#D8B496]">·</span>
               <span>
-                <strong className="font-semibold text-[#3B2112]">{data.progress.streakDays}</strong>-day streak
+                <strong className="font-semibold text-[#3B2112]">{data.progress.streakDays}</strong>d streak
               </span>
-              <span aria-hidden="true" className="text-[#D8B496]">·</span>
-              <span>Last sync: {data.capabilities.lastSuccessfulSyncLabel}</span>
+              <span className="hidden items-center gap-2 sm:inline-flex">
+                <span aria-hidden="true" className="text-[#D8B496]">·</span>
+                <span>Last sync: {data.capabilities.lastSuccessfulSyncLabel}</span>
+              </span>
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center">
             <button
               type="button"
               onClick={onOpenChat}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A] whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-2xl bg-[#BF490E] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#A63D0A] whitespace-nowrap shrink-0 sm:min-h-[42px] sm:px-4 sm:py-2 sm:text-sm"
             >
-              <MessageSquare className="h-4 w-4" aria-hidden="true" />
-              Chat with Algorythm
+              <MessageSquare className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+              <span className="sm:hidden">Chat</span>
+              <span className="hidden sm:inline">Chat with Algorythm</span>
             </button>
           </div>
         </div>
@@ -251,7 +226,7 @@ export function TodayView({
           </p>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3 sm:space-y-4">
           {activeItems.map((item) => {
             const prob = item.problem;
             const title = prob?.title ?? item.slug;
@@ -264,9 +239,9 @@ export function TodayView({
             return (
               <article
                 key={item.id}
-                className="rounded-3xl bg-[#FFF9F4] p-5 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)] transition-shadow sm:p-6"
+                className="rounded-3xl bg-[#FFF9F4] p-4 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)] transition-shadow sm:p-6"
               >
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#6E4327]">
                       {prob?.frontendId != null && (
@@ -284,12 +259,12 @@ export function TodayView({
                       <span>{sourceLabel(item)}</span>
                     </div>
 
-                    <h2 className="mt-1.5 text-lg font-semibold leading-snug text-[#3B2112]">
+                    <h2 className="mt-1 text-base font-semibold leading-snug text-[#3B2112] sm:mt-1.5 sm:text-lg">
                       {title}
                     </h2>
 
                     {item.notes && (
-                      <p className="mt-1.5 text-sm text-[#6E4327]">{item.notes}</p>
+                      <p className="mt-1 text-xs text-[#6E4327] sm:mt-1.5 sm:text-sm">{item.notes}</p>
                     )}
 
                     {isSolved && (
@@ -304,7 +279,7 @@ export function TodayView({
                     href={leetcodeUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E] whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E] whitespace-nowrap shrink-0 sm:min-h-[44px]"
                   >
                     Open on LeetCode
                     <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
@@ -312,32 +287,32 @@ export function TodayView({
                 </div>
 
                 {!isSolved && (
-                  <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[#F1DEC9] pt-4">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#F1DEC9] pt-3 sm:mt-5 sm:pt-4">
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={() => void runAction(item.id, 'hard')}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3.5 py-2 text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
                     >
-                      <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                      <RotateCcw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
                       Too hard
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={() => void runAction(item.id, 'swap')}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3.5 py-2 text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
                     >
-                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                      <RefreshCw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
                       Swap
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={() => void runAction(item.id, 'skip')}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3.5 py-2 text-sm font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
                     >
-                      <SkipForward className="h-4 w-4" aria-hidden="true" />
+                      <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
                       Skip
                     </button>
                   </div>

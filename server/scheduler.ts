@@ -1,19 +1,22 @@
 import {
   canSendProactiveUpdate,
   composeProactiveMessage,
+  computeIdleStatus,
   getIstDayStartIso,
   isQuietHoursIst,
   makeProactiveChatMessage,
+  shouldAskSolveExplanation,
   type ProactiveMessage,
 } from '../shared/algorythm.ts';
 import type { CoachStore } from '../shared/db-interface.ts';
 import { ensureDailyPlan, ensureWeeklyPlan, finalizeWeekAndPlanNext } from '../shared/planner.ts';
 import {
+  addDays,
   buildReminderDedupeKey,
   getIstDateKey,
   isWithinReminderWindow,
 } from '../shared/timezone.ts';
-import type { SyncResult } from '../shared/types.ts';
+import type { DailyAssignment, SyncResult } from '../shared/types.ts';
 import { isLeetCodeConfigured, runIncrementalSync } from './leetcode.ts';
 import { sendPushToAll } from './push.ts';
 
@@ -49,14 +52,25 @@ async function handleSyncProactiveUpdates(
   if (!syncResult || !syncResult.ok || isQuietHoursIst(now)) return;
   const nowIso = now.toISOString();
 
-  // 1. Celebrate newly solved problems
+  // 1. Celebrate newly solved problems (at most once/day, ask approach + time complexity)
   if (syncResult.newlyMarkedSolved.length > 0) {
-    const solvedKey = `solved:${todayKey}:${syncResult.newlyMarkedSolved[0]}`;
+    const firstSlug = syncResult.newlyMarkedSolved[0];
+    const [probs, recs] = await Promise.all([
+      store.getProblemsBySlugs(syncResult.newlyMarkedSolved),
+      store.getSolvedRecordsBySlugs([firstSlug]),
+    ]);
+    const titleBySlug = new Map(probs.map((p) => [p.slug, p.title]));
+    const firstProb = probs.find((p) => p.slug === firstSlug);
+    const askExplain = shouldAskSolveExplanation(recentKeys, todayKey, firstSlug, {
+      difficulty: firstProb?.difficulty,
+      failedAttempts: recs[0]?.failedAttempts ?? 0,
+    });
+    const solvedKey = askExplain
+      ? `solved:${todayKey}:${firstSlug}:explain`
+      : `solved:${todayKey}:${firstSlug}`;
     if (canSendProactiveUpdate(recentKeys, solvedKey, todayKey)) {
-      const probs = await store.getProblemsBySlugs(syncResult.newlyMarkedSolved);
-      const titleBySlug = new Map(probs.map((p) => [p.slug, p.title]));
       const titles = syncResult.newlyMarkedSolved.map((s) => titleBySlug.get(s) ?? s);
-      const msg = composeProactiveMessage({ kind: 'solved', solvedTitles: titles });
+      const msg = composeProactiveMessage({ kind: 'solved', solvedTitles: titles, askExplain });
       await deliverProactive(store, recentKeys, solvedKey, 'solved', msg, nowIso);
     }
   }
@@ -83,6 +97,34 @@ async function handleSyncProactiveUpdates(
   }
 }
 
+async function loadIdleContext(
+  store: CoachStore,
+  todayKey: string,
+  now: Date,
+  weekTopicName: string | undefined,
+  pendingAssignments: DailyAssignment[]
+) {
+  const [settings, syncLogs, acceptedTs, checkIns] = await Promise.all([
+    store.getSettings(),
+    store.listSyncLogs(1),
+    store.listAcceptedSubmissionTimestamps(),
+    store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
+  ]);
+  const idleStatus = computeIdleStatus({
+    todayKey,
+    now,
+    acceptedTimestamps: acceptedTs,
+    checkIns,
+    settings,
+    latestSync: syncLogs[0] ?? null,
+    leetcodeConfigured: isLeetCodeConfigured(),
+    pendingAssignments,
+    weekTopicName: weekTopicName ?? null,
+  });
+  const hasCheckInToday = checkIns.some((c) => c.dateKey === todayKey);
+  return { idleStatus, checkIns, hasCheckInToday };
+}
+
 export async function runSchedulerTick(store: CoachStore, now: Date = new Date()): Promise<void> {
   if (tickInFlight) return;
   tickInFlight = true;
@@ -102,8 +144,16 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
       await handleSyncProactiveUpdates(store, syncResult, recentKeys, todayKey, now);
     }
 
-    // 2. Morning reminder (default 08:00 IST): Today's problems
-    if (isWithinReminderWindow(now, settings.morningReminderTime, 20)) {
+    // Respect quiet hours (22:00–07:30 IST) for all proactive notifications
+    if (isQuietHoursIst(now)) return;
+
+    const needMorning = isWithinReminderWindow(now, settings.morningReminderTime, 20);
+    const needEvening = isWithinReminderWindow(now, settings.eveningReminderTime, 20);
+    const needSunday = isWithinReminderWindow(now, settings.sundaySummaryTime, 20, 0);
+    if (!needMorning && !needEvening && !needSunday) return;
+
+    // 2. Morning reminder (default 08:00 IST): Today's problems + idle-tier voice
+    if (needMorning) {
       const key = buildReminderDedupeKey('morning', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const [weekPlan, today] = await Promise.all([
@@ -111,43 +161,74 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
           ensureDailyPlan(store, todayKey, nowIso),
         ]);
         const pending = today.filter((a) => a.status === 'pending');
+        const { idleStatus } = await loadIdleContext(store, todayKey, now, weekPlan.topicName, today);
         const msg = composeProactiveMessage({
           kind: 'morning',
           topicName: weekPlan.topicName,
           pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+          idleStatus,
         });
         await deliverProactive(store, recentKeys, key, 'morning', msg, nowIso);
       }
     }
 
-    // 3. Evening reminder (default 21:00 IST): Sync first, send ONLY if something is unsolved
-    if (isWithinReminderWindow(now, settings.eveningReminderTime, 20)) {
+    // 3. Evening check-in (default 21:00 IST): sync first, ask what was learned/built + idle-tier voice
+    if (needEvening) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!recentKeys.includes(key)) {
         if (isLeetCodeConfigured() && !syncResult) {
           syncResult = await runIncrementalSync(store, 'incremental');
           await handleSyncProactiveUpdates(store, syncResult, recentKeys, todayKey, now);
         }
-        const today = await ensureDailyPlan(store, todayKey, nowIso);
+        const [weekPlan, today] = await Promise.all([
+          ensureWeeklyPlan(store, todayKey),
+          ensureDailyPlan(store, todayKey, nowIso),
+        ]);
         const pending = today.filter((a) => a.status === 'pending');
-        if (pending.length > 0 && canSendProactiveUpdate(recentKeys, key, todayKey)) {
+        const { idleStatus, hasCheckInToday } = await loadIdleContext(
+          store,
+          todayKey,
+          now,
+          weekPlan.topicName,
+          today
+        );
+        const shouldSend = pending.length > 0 || !hasCheckInToday;
+        if (shouldSend && canSendProactiveUpdate(recentKeys, key, todayKey)) {
           const msg = composeProactiveMessage({
             kind: 'evening',
             pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+            hasCheckInToday,
+            idleStatus,
           });
           await deliverProactive(store, recentKeys, key, 'evening', msg, nowIso);
-        } else if (pending.length === 0) {
+        } else if (!shouldSend) {
           await store.recordNotificationSent(key, 'evening_all_done', 0);
           recentKeys.push(key);
         }
       }
     }
 
-    // 4. Sunday evening summary (default Sunday 19:00 IST)
-    if (isWithinReminderWindow(now, settings.sundaySummaryTime, 20, 0)) {
+    // 4. Sunday evening weekly review (default Sunday 19:00 IST)
+    if (needSunday) {
       const key = buildReminderDedupeKey('sunday_summary', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
-        const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey);
+        const [weekPlan, today] = await Promise.all([
+          ensureWeeklyPlan(store, todayKey),
+          ensureDailyPlan(store, todayKey, nowIso),
+        ]);
+        const { idleStatus, checkIns } = await loadIdleContext(
+          store,
+          todayKey,
+          now,
+          weekPlan.topicName,
+          today
+        );
+        const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey, {
+          settings,
+          weekPlan,
+          checkIns,
+          idleStatus,
+        });
         const msg = composeProactiveMessage({
           kind: 'weekly_summary',
           summary,
@@ -162,7 +243,6 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
 }
 
 export function startScheduler(store: CoachStore): NodeJS.Timeout {
-  // Run once shortly after boot, then every 60 seconds
   setTimeout(() => {
     void runSchedulerTick(store).catch(() => {});
   }, 5000);

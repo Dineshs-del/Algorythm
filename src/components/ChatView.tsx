@@ -3,9 +3,12 @@ import { ArrowUp, Trash2 } from 'lucide-react';
 import type { AvatarMood, ChatMessage } from '../../shared/types.ts';
 import { api, streamChatMessage } from '../lib/api.ts';
 import { BunnyStaticMark } from './AlgorythmBunnySlot.tsx';
+import { ChatMarkdown } from './ChatMarkdown.tsx';
 
 interface ChatViewProps {
   geminiConfigured: boolean;
+  bunnyAnchorRef: React.RefObject<HTMLDivElement | null>;
+  onMoodChange?: (mood: AvatarMood) => void;
   onDataChanged: () => Promise<void>;
 }
 
@@ -16,7 +19,12 @@ const STARTER_PROMPTS = [
   'Which patterns should I practise?',
 ];
 
-export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
+export function ChatView({
+  geminiConfigured,
+  bunnyAnchorRef,
+  onMoodChange,
+  onDataChanged,
+}: ChatViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [input, setInput] = useState('');
@@ -119,6 +127,10 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
     ? 'thinking'
     : (lastAssistant?.mood ?? 'waiting');
 
+  useEffect(() => {
+    onMoodChange?.(activeMood);
+  }, [activeMood, onMoodChange]);
+
   const moodLabel =
     activeMood === 'thinking'
       ? 'Thinking…'
@@ -129,16 +141,20 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
           : 'Ready for your questions and updates';
 
   return (
-    <div className="flex h-[calc(100dvh-148px)] flex-col lg:h-[calc(100dvh-96px)]">
-      {/* Header: bunny talks; model and tool names hidden */}
-      <div className="flex items-center justify-between gap-3 border-b border-[#EBD1B8] pb-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <BunnyStaticMark className="h-11 w-11 shrink-0 rounded-2xl shadow-[0_6px_16px_-10px_rgba(122,62,24,0.28)]" />
+    <div className="flex h-[calc(100dvh-140px)] flex-col lg:h-[calc(100dvh-96px)]">
+      {/* Header: shared live 3D bunny docks in this anchor slot; model and tool names hidden */}
+      <div className="flex items-center justify-between gap-3 border-b border-[#EBD1B8] pb-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div
+            ref={bunnyAnchorRef}
+            aria-hidden="true"
+            className="h-12 w-12 shrink-0 rounded-2xl bg-[#FCEEE1]"
+          />
           <div className="min-w-0">
-            <h1 className="text-xl font-bold tracking-tight text-[#3B2112] sm:text-2xl truncate">
+            <h1 className="truncate text-xl font-bold tracking-tight text-[#3B2112] sm:text-2xl">
               Algorythm
             </h1>
-            <p className="text-xs text-[#6E4327] truncate">{moodLabel}</p>
+            <p className="truncate text-xs text-[#6E4327]">{moodLabel}</p>
           </div>
         </div>
         {messages.length > 0 && (
@@ -198,9 +214,9 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
                   <BunnyStaticMark className="mb-0.5 h-7 w-7 shrink-0 rounded-xl" />
                 )}
                 <div
-                  className={`whitespace-pre-wrap rounded-3xl px-4 py-3 text-sm leading-relaxed ${
+                  className={`min-w-0 rounded-3xl px-4 py-3 text-sm leading-relaxed ${
                     msg.role === 'user'
-                      ? 'bg-[#BF490E] text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.45)]'
+                      ? 'whitespace-pre-wrap bg-[#BF490E] text-white shadow-[0_8px_18px_-10px_rgba(191,73,14,0.45)]'
                       : 'bg-[#FFF9F4] text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]'
                   }`}
                 >
@@ -209,7 +225,11 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
                       Algorythm update
                     </span>
                   )}
-                  {msg.content}
+                  {msg.role === 'assistant' ? (
+                    <ChatMarkdown content={msg.content} />
+                  ) : (
+                    msg.content
+                  )}
                 </div>
               </div>
 
@@ -227,8 +247,14 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
           <div className="flex flex-col items-start space-y-2">
             <div className="flex max-w-[92%] items-end gap-2 sm:max-w-[80%]">
               <BunnyStaticMark className="mb-0.5 h-7 w-7 shrink-0 rounded-xl" />
-              <div className="whitespace-pre-wrap rounded-3xl bg-[#FFF9F4] px-4 py-3 text-sm leading-relaxed text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]">
-                {draftText || (working ? 'Checking your plan…' : 'Thinking…')}
+              <div className="min-w-0 rounded-3xl bg-[#FFF9F4] px-4 py-3 text-sm leading-relaxed text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]">
+                {draftText ? (
+                  <ChatMarkdown content={draftText} streaming />
+                ) : working ? (
+                  'Checking your plan…'
+                ) : (
+                  'Thinking…'
+                )}
               </div>
             </div>
             {draftChanges.length > 0 && (
@@ -264,8 +290,8 @@ export function ChatView({ geminiConfigured, onDataChanged }: ChatViewProps) {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask Algorythm for a hint, plan update, or check-in…"
-          className="max-h-36 min-h-[46px] flex-1 resize-y rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-4 py-3 text-sm text-[#3B2112] placeholder:text-[#A47958] focus:border-[#BF490E] focus:outline-none focus:ring-2 focus:ring-[#BF490E]/20"
+          placeholder="Message Algorythm…"
+          className="max-h-36 min-h-[46px] flex-1 resize-none rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-4 py-3 text-sm text-[#3B2112] placeholder:text-[#A47958] focus:border-[#BF490E] focus:outline-none focus:ring-2 focus:ring-[#BF490E]/20 sm:resize-y"
         />
         <button
           type="submit"

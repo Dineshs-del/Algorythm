@@ -179,6 +179,52 @@ export interface ProgressSummary {
   revisionsDue: RevisionItem[];
 }
 
+export type LearnerNoteCategory = 'goal' | 'weak_spot' | 'stuck_reason' | 'general';
+
+export interface LearnerNote {
+  id: string;
+  category: LearnerNoteCategory;
+  content: string;
+  topic: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CheckInKind = 'work' | 'skip';
+
+export interface DailyCheckIn {
+  dateKey: string;
+  kind: CheckInKind;
+  summary: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type IdleTier = 'normal' | 'gentle' | 'firm' | 'blunt';
+
+export interface IdleStatus {
+  idleDays: number;
+  tier: IdleTier;
+  syncStale: boolean;
+  syncWarningReason: string | null;
+  uncountedDays: number;
+  lastActiveDate: string | null;
+  skipDayUsedThisWeek: boolean;
+  skipDaysExcused: string[];
+  targetProblemTitle: string | null;
+  targetProblemSlug: string | null;
+  weekTopicName: string | null;
+  pendingCount: number;
+}
+
+export interface WeeklyReview {
+  weekStart: string;
+  improved: string[];
+  avoided: string[];
+  nextFocus: string;
+  summaryText: string;
+}
+
 export type ToolName =
   | 'get_today'
   | 'get_week_plan'
@@ -187,7 +233,12 @@ export type ToolName =
   | 'skip_today'
   | 'mark_hard'
   | 'get_progress'
-  | 'sync_now';
+  | 'sync_now'
+  | 'save_learner_note'
+  | 'list_learner_notes'
+  | 'delete_learner_note'
+  | 'log_check_in'
+  | 'use_skip_day';
 
 export interface SyncResult {
   ok: boolean;

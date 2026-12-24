@@ -1,9 +1,12 @@
+import { buildWeeklyReview } from './algorythm.ts';
 import type { CoachStore } from './db-interface.ts';
 import { DEFAULT_TOPICS, TOPIC_TAG_ALIASES } from './seed.ts';
 import { addDays, diffDays, getIstDateKey, getWeekStartIst } from './timezone.ts';
 import type {
   CoachSettings,
   DailyAssignment,
+  DailyCheckIn,
+  IdleStatus,
   Problem,
   ProgressSummary,
   RevisionItem,
@@ -12,6 +15,7 @@ import type {
   TopicDefinition,
   TopicProgressRow,
   WeeklyPlan,
+  WeeklyReview,
 } from './types.ts';
 
 export const REVISION_INTERVALS_DAYS = [3, 7, 21] as const;
@@ -826,16 +830,43 @@ export async function computeProgress(
 export async function finalizeWeekAndPlanNext(
   store: CoachStore,
   sundayDateKey: string = getIstDateKey(),
-  preloaded?: { settings?: CoachSettings; topics?: TopicDefinition[]; weekPlan?: WeeklyPlan }
-): Promise<{ summary: string; nextPlan: WeeklyPlan }> {
+  preloaded?: {
+    settings?: CoachSettings;
+    topics?: TopicDefinition[];
+    weekPlan?: WeeklyPlan;
+    checkIns?: DailyCheckIn[];
+    idleStatus?: IdleStatus;
+  }
+): Promise<{ summary: string; review: WeeklyReview; nextPlan: WeeklyPlan }> {
   const settings = preloaded?.settings ?? (await store.getSettings());
   const topics = preloaded?.topics ?? (await store.listTopics());
   const currentPlan =
     preloaded?.weekPlan ?? (await ensureWeeklyPlan(store, sundayDateKey, { settings, topics }));
   const weekEnd = addDays(currentPlan.weekStart, 6);
-  const weekAssignments = await store.listAssignmentsInRange(currentPlan.weekStart, weekEnd);
-  const solvedCount = weekAssignments.filter((a) => a.status === 'solved').length;
-  const activeCount = weekAssignments.filter((a) => a.status !== 'skipped').length;
+  const prevWeekStart = addDays(currentPlan.weekStart, -7);
+  const prevWeekEnd = addDays(prevWeekStart, 6);
+
+  const [weekAssignments, prevWeekAssignments, revisions, checkIns] = await Promise.all([
+    store.listAssignmentsInRange(currentPlan.weekStart, weekEnd),
+    store.listAssignmentsInRange(prevWeekStart, prevWeekEnd),
+    store.listRevisions(),
+    preloaded?.checkIns
+      ? Promise.resolve(preloaded.checkIns)
+      : store.listDailyCheckIns(currentPlan.weekStart, weekEnd),
+  ]);
+
+  const relevantSlugs = Array.from(
+    new Set([
+      ...weekAssignments.map((a) => a.slug),
+      ...revisions.map((r) => r.slug),
+    ])
+  );
+  const problemsBySlug = new Map(
+    (relevantSlugs.length > 0 ? await store.getProblemsBySlugs(relevantSlugs) : []).map((p) => [
+      p.slug,
+      p,
+    ])
+  );
 
   const order = settings.topicOrder.length > 0
     ? settings.topicOrder
@@ -846,7 +877,19 @@ export async function finalizeWeekAndPlanNext(
   const nextSlug = currentIdx >= 0 ? order[(currentIdx + 1) % order.length] : order[0];
   const nextName = topicMap.get(nextSlug) ?? nextSlug;
 
-  const summary = `Week of ${currentPlan.weekStart} (${currentPlan.topicName}): solved ${solvedCount}/${activeCount} assigned problems. Next week's topic: ${nextName}.`;
+  const review = buildWeeklyReview({
+    weekStart: currentPlan.weekStart,
+    topicName: currentPlan.topicName ?? currentPlan.topicSlug,
+    nextTopicName: nextName,
+    weekAssignments,
+    prevWeekAssignments,
+    revisions,
+    checkIns,
+    problemsBySlug,
+    idleStatus: preloaded?.idleStatus,
+  });
+
+  const summary = review.summaryText;
   const now = new Date().toISOString();
 
   await store.upsertWeeklyPlan({
@@ -869,5 +912,5 @@ export async function finalizeWeekAndPlanNext(
   };
   await store.upsertWeeklyPlan(nextPlan);
 
-  return { summary, nextPlan };
+  return { summary, review, nextPlan };
 }

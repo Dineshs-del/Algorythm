@@ -1,10 +1,17 @@
-import { buildPatternStruggleSummary } from './algorythm.ts';
+import {
+  buildPatternStruggleSummary,
+  computeIdleStatus,
+  formatIdleStatusForPrompt,
+  formatLearnerNotesForPrompt,
+} from './algorythm.ts';
 import {
   GEMINI_FUNCTION_TOOLS,
   executeCoachTool,
 } from './agent-tools.ts';
 import type { CoachStore } from './db-interface.ts';
+import { ensureDailyPlan, ensureWeeklyPlan } from './planner.ts';
 import { buildCoachSystemInstruction } from './system-prompt.ts';
+import { addDays, getIstDateKey } from './timezone.ts';
 import type { ChatMessage, SyncResult, ToolEvent } from './types.ts';
 
 export const MAX_TOOL_ROUNDS = 5;
@@ -273,15 +280,48 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
   await store.appendChatMessage(userMsg);
   callbacks.onUserSaved?.(userMsg);
 
-  const [history, problems, solvedRecords, revisions] = await Promise.all([
+  const todayKey = getIstDateKey();
+  const [
+    history,
+    problems,
+    solvedRecords,
+    revisions,
+    notes,
+    checkIns,
+    acceptedTs,
+    settings,
+    syncLogs,
+    weekPlan,
+    todayItems,
+  ] = await Promise.all([
     store.listChatMessages(16),
     store.listProblems(),
     store.listSolvedRecords(),
     store.listRevisions(),
+    store.listLearnerNotes(15),
+    store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
+    store.listAcceptedSubmissionTimestamps(),
+    store.getSettings(),
+    store.listSyncLogs(1),
+    ensureWeeklyPlan(store, todayKey),
+    ensureDailyPlan(store, todayKey),
   ]);
   const prior = history.slice(0, -1);
   const patternMemory = buildPatternStruggleSummary(problems, solvedRecords, revisions).summaryText;
-  const systemInstruction = buildCoachSystemInstruction(patternMemory);
+  const idleStatus = computeIdleStatus({
+    todayKey,
+    acceptedTimestamps: acceptedTs,
+    checkIns,
+    settings,
+    latestSync: syncLogs[0] ?? null,
+    pendingAssignments: todayItems,
+    weekTopicName: weekPlan.topicName,
+  });
+  const systemInstruction = buildCoachSystemInstruction({
+    patternMemory,
+    learnerNotes: formatLearnerNotesForPrompt(notes),
+    idleStatus: formatIdleStatusForPrompt(idleStatus),
+  });
 
   let workingInput: Array<Record<string, unknown>> = prior.map((m) => ({
     type: m.role === 'user' ? 'user_input' : 'model_output',
@@ -357,8 +397,8 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
   if (!assistantText.trim()) {
     assistantText =
       changedEntities.length > 0
-        ? `Done. ${changedEntities.join(' · ')}`
-        : 'Done. Let me know what you want to check next.';
+        ? `Updated: ${changedEntities.join(' · ')}.`
+        : "I couldn't put a reply together just now. Try asking once more.";
     callbacks.onDelta?.(assistantText);
   }
 

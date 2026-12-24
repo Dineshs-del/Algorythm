@@ -1,5 +1,6 @@
 import { Suspense, lazy } from 'react';
 import type { AvatarMood } from '../../shared/types.ts';
+import type { BunnyMode } from '../lib/bunny-layout.ts';
 
 const LazyBunny3D = lazy(() => import('./AlgorythmBunny3D.tsx'));
 
@@ -7,6 +8,8 @@ interface AlgorythmBunnySlotProps {
   mood: AvatarMood;
   resetSignal?: number;
   embedded?: boolean;
+  mode?: BunnyMode | 'preview';
+  interactive?: boolean;
   className?: string;
 }
 
@@ -40,15 +43,23 @@ export function AlgorythmBunnySlot({
   mood,
   resetSignal = 0,
   embedded = false,
+  mode,
+  interactive,
   className = '',
 }: AlgorythmBunnySlotProps) {
+  const effectiveMode = mode ?? (embedded ? 'large' : 'preview');
+  const fallbackSize =
+    effectiveMode === 'header' || effectiveMode === 'compact'
+      ? 'h-full w-full p-1'
+      : effectiveMode === 'large'
+        ? 'h-24 w-24 sm:h-32 sm:w-32'
+        : 'h-40 w-40';
+
   return (
     <Suspense
       fallback={
-        <div
-          className={`flex h-full w-full items-center justify-center bg-[#FBE9DA] ${className}`}
-        >
-          <BunnyStaticMark className={embedded ? 'h-28 w-28' : 'h-40 w-40'} />
+        <div className={`flex h-full w-full items-center justify-center ${className}`}>
+          <BunnyStaticMark className={fallbackSize} />
         </div>
       }
     >
@@ -56,6 +67,8 @@ export function AlgorythmBunnySlot({
         mood={mood}
         resetSignal={resetSignal}
         embedded={embedded}
+        mode={effectiveMode}
+        interactive={interactive}
         className={className}
       />
     </Suspense>

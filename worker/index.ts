@@ -1,9 +1,12 @@
 import {
   canSendProactiveUpdate,
   composeProactiveMessage,
+  computeIdleStatus,
+  containsLikelySecret,
   getIstDayStartIso,
   isQuietHoursIst,
   makeProactiveChatMessage,
+  shouldAskSolveExplanation,
   type ProactiveMessage,
 } from '../shared/algorythm.ts';
 import {
@@ -32,13 +35,14 @@ import {
 } from '../shared/planner.ts';
 import { resolveTopicSlug } from '../shared/seed.ts';
 import {
+  addDays,
   buildReminderDedupeKey,
   formatIstTimestamp,
   getIstDateKey,
   isWithinReminderWindow,
   parseHHMM,
 } from '../shared/timezone.ts';
-import type { SyncResult } from '../shared/types.ts';
+import type { LearnerNoteCategory, SyncResult } from '../shared/types.ts';
 import { sendWebPushViaFetch } from '../shared/webpush-crypto.ts';
 import { D1CoachStore, type D1Database } from './d1-store.ts';
 
@@ -653,6 +657,49 @@ export default {
         return handleChatStream(store, env, msg);
       }
 
+      if (url.pathname === '/api/notes' && request.method === 'GET') {
+        return jsonResponse({ notes: await store.listLearnerNotes(50) });
+      }
+
+      if (url.pathname === '/api/notes' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          category?: string;
+          content?: string;
+          topic?: string | null;
+        };
+        const validCategories = new Set(['goal', 'weak_spot', 'stuck_reason', 'general']);
+        const category = validCategories.has(String(body?.category ?? ''))
+          ? (String(body.category) as LearnerNoteCategory)
+          : 'general';
+        const content = String(body?.content ?? '').trim().slice(0, 500);
+        const topic = body?.topic ? String(body.topic).trim().slice(0, 80) : null;
+        if (!content) return jsonResponse({ error: 'Note content cannot be empty.' }, 400);
+        if (containsLikelySecret(content) || (topic && containsLikelySecret(topic))) {
+          return jsonResponse(
+            { error: "I can't save passwords, tokens, cookies, or API keys in learner notes." },
+            400
+          );
+        }
+        const now = new Date().toISOString();
+        const note = {
+          id: `note_${crypto.randomUUID()}`,
+          category,
+          content,
+          topic,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await store.upsertLearnerNote(note);
+        return jsonResponse({ ok: true, note }, 201);
+      }
+
+      const noteMatch = /^\/api\/notes\/([^/]+)$/.exec(url.pathname);
+      if (noteMatch && request.method === 'DELETE') {
+        const id = decodeURIComponent(noteMatch[1]);
+        const deleted = await store.deleteLearnerNote(id);
+        return jsonResponse({ ok: true, deleted }, deleted ? 200 : 404);
+      }
+
       return jsonResponse({ error: 'Not found' }, 404);
     } catch (err) {
       return jsonResponse(
@@ -712,12 +759,23 @@ export default {
     // 1b. Event-driven proactive check-ins (only outside IST quiet hours)
     if (syncResult?.ok && !isQuietHoursIst(now)) {
       if (syncResult.newlyMarkedSolved.length > 0) {
-        const solvedKey = `solved:${todayKey}:${syncResult.newlyMarkedSolved[0]}`;
+        const firstSlug = syncResult.newlyMarkedSolved[0];
+        const [solvedProbs, solvedRecs] = await Promise.all([
+          store.getProblemsBySlugs(syncResult.newlyMarkedSolved),
+          store.getSolvedRecordsBySlugs([firstSlug]),
+        ]);
+        const titleBySlug = new Map(solvedProbs.map((p) => [p.slug, p.title]));
+        const firstProb = solvedProbs.find((p) => p.slug === firstSlug);
+        const askExplain = shouldAskSolveExplanation(recentKeys, todayKey, firstSlug, {
+          difficulty: firstProb?.difficulty,
+          failedAttempts: solvedRecs[0]?.failedAttempts ?? 0,
+        });
+        const solvedKey = askExplain
+          ? `solved:${todayKey}:${firstSlug}:explain`
+          : `solved:${todayKey}:${firstSlug}`;
         if (canSendProactiveUpdate(recentKeys, solvedKey, todayKey)) {
-          const solvedProbs = await store.getProblemsBySlugs(syncResult.newlyMarkedSolved);
-          const titleBySlug = new Map(solvedProbs.map((p) => [p.slug, p.title]));
           const solvedTitles = syncResult.newlyMarkedSolved.map((s) => titleBySlug.get(s) ?? s);
-          const msg = composeProactiveMessage({ kind: 'solved', solvedTitles });
+          const msg = composeProactiveMessage({ kind: 'solved', solvedTitles, askExplain });
           await sendProactive(solvedKey, 'solved', msg);
         }
       }
@@ -743,6 +801,30 @@ export default {
       }
     }
 
+    // Respect quiet hours (22:00–07:30 IST) for all scheduled proactive messages
+    if (isQuietHoursIst(now) || (!needMorning && !needEvening && !needSunday)) {
+      return;
+    }
+
+    // Load idle-day & check-in state once for all windows in this tick (stays well under 50 D1 queries)
+    const [syncLogs, acceptedTs, checkIns] = await Promise.all([
+      store.listSyncLogs(1),
+      store.listAcceptedSubmissionTimestamps(),
+      store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
+    ]);
+    const idleStatus = computeIdleStatus({
+      todayKey,
+      now,
+      acceptedTimestamps: acceptedTs,
+      checkIns,
+      settings,
+      latestSync: syncLogs[0] ?? null,
+      leetcodeConfigured: Boolean(env.LEETCODE_SESSION?.trim()),
+      pendingAssignments: today,
+      weekTopicName: weekPlan.topicName,
+    });
+    const hasCheckInToday = checkIns.some((c) => c.dateKey === todayKey);
+
     // 2. Morning reminder
     if (needMorning) {
       const key = buildReminderDedupeKey('morning', todayKey);
@@ -752,30 +834,34 @@ export default {
           kind: 'morning',
           topicName: weekPlan.topicName,
           pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+          idleStatus,
         });
         await sendProactive(key, 'morning', msg);
       }
     }
 
-    // 3. Evening reminder: only if unsolved (sync already ran above)
+    // 3. Evening check-in (asks what was learned/built, even when all LeetCode items are solved)
     if (needEvening) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!recentKeys.includes(key)) {
         const pending = today.filter((a) => a.status === 'pending');
-        if (pending.length > 0 && canSendProactiveUpdate(recentKeys, key, todayKey)) {
+        const shouldSend = pending.length > 0 || !hasCheckInToday;
+        if (shouldSend && canSendProactiveUpdate(recentKeys, key, todayKey)) {
           const msg = composeProactiveMessage({
             kind: 'evening',
             pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+            hasCheckInToday,
+            idleStatus,
           });
           await sendProactive(key, 'evening', msg);
-        } else if (pending.length === 0) {
+        } else if (!shouldSend) {
           await store.recordNotificationSent(key, 'evening_all_done', 0);
           recentKeys.push(key);
         }
       }
     }
 
-    // 4. Sunday summary & next week plan
+    // 4. Sunday weekly review & next week plan
     if (needSunday) {
       const key = buildReminderDedupeKey('sunday_summary', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
@@ -783,6 +869,8 @@ export default {
           settings,
           topics,
           weekPlan,
+          checkIns,
+          idleStatus,
         });
         const msg = composeProactiveMessage({
           kind: 'weekly_summary',

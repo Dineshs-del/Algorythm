@@ -4,7 +4,9 @@ import type {
   ChatMessage,
   CoachSettings,
   DailyAssignment,
+  DailyCheckIn,
   Difficulty,
+  LearnerNote,
   Problem,
   PushSubscriptionRecord,
   RevisionItem,
@@ -400,6 +402,16 @@ export class D1CoachStore implements CoachStore {
     }));
   }
 
+  async listAcceptedSubmissionTimestamps(sinceIso?: string): Promise<string[]> {
+    const stmt = sinceIso
+      ? this.db
+          .prepare('SELECT submitted_at FROM submissions WHERE is_accepted = 1 AND submitted_at >= ? ORDER BY submitted_at DESC')
+          .bind(sinceIso)
+      : this.db.prepare('SELECT submitted_at FROM submissions WHERE is_accepted = 1 ORDER BY submitted_at DESC');
+    const { results } = await stmt.all();
+    return results.map((r) => String(r.submitted_at));
+  }
+
   async getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null> {
     const r = await this.db.prepare('SELECT * FROM weekly_plans WHERE week_start = ?').bind(weekStart).first();
     if (!r) return null;
@@ -690,5 +702,76 @@ export class D1CoachStore implements CoachStore {
 
   async deleteSession(tokenHash: string): Promise<void> {
     await this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+  }
+
+  async listLearnerNotes(limit = 50): Promise<LearnerNote[]> {
+    const { results } = await this.db
+      .prepare('SELECT * FROM learner_notes ORDER BY updated_at DESC LIMIT ?')
+      .bind(limit)
+      .all();
+    return results.map((r) => ({
+      id: String(r.id),
+      category: String(r.category) as LearnerNote['category'],
+      content: String(r.content),
+      topic: r.topic ? String(r.topic) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertLearnerNote(note: LearnerNote): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO learner_notes (id, category, content, topic, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET category = excluded.category, content = excluded.content, topic = excluded.topic, updated_at = excluded.updated_at`
+      )
+      .bind(note.id, note.category, note.content, note.topic, note.createdAt, note.updatedAt)
+      .run();
+  }
+
+  async deleteLearnerNote(id: string): Promise<boolean> {
+    const res = await this.db.prepare('DELETE FROM learner_notes WHERE id = ?').bind(id).run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
+
+  async getDailyCheckIn(dateKey: string): Promise<DailyCheckIn | null> {
+    const r = await this.db
+      .prepare('SELECT * FROM daily_check_ins WHERE date_key = ?')
+      .bind(dateKey)
+      .first();
+    if (!r) return null;
+    return {
+      dateKey: String(r.date_key),
+      kind: String(r.kind) as DailyCheckIn['kind'],
+      summary: String(r.summary ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async listDailyCheckIns(startDate: string, endDate: string): Promise<DailyCheckIn[]> {
+    const { results } = await this.db
+      .prepare('SELECT * FROM daily_check_ins WHERE date_key >= ? AND date_key <= ? ORDER BY date_key DESC')
+      .bind(startDate, endDate)
+      .all();
+    return results.map((r) => ({
+      dateKey: String(r.date_key),
+      kind: String(r.kind) as DailyCheckIn['kind'],
+      summary: String(r.summary ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertDailyCheckIn(entry: DailyCheckIn): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO daily_check_ins (date_key, kind, summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(date_key) DO UPDATE SET kind = excluded.kind, summary = excluded.summary, updated_at = excluded.updated_at`
+      )
+      .bind(entry.dateKey, entry.kind, entry.summary, entry.createdAt, entry.updatedAt)
+      .run();
   }
 }

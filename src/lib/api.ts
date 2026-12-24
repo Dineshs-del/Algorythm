@@ -2,6 +2,8 @@ import type {
   ChatMessage,
   CoachSettings,
   DailyAssignment,
+  LearnerNote,
+  LearnerNoteCategory,
   ProgressSummary,
   SyncLogEntry,
   SyncResult,
@@ -144,6 +146,17 @@ export const api = {
       '/api/chat'
     ),
   clearChat: () => apiJson<{ ok: boolean }>('/api/chat', { method: 'DELETE' }),
+
+  listNotes: () => apiJson<{ notes: LearnerNote[] }>('/api/notes'),
+  createNote: (note: { category: LearnerNoteCategory; content: string; topic?: string | null }) =>
+    apiJson<{ ok: boolean; note: LearnerNote }>('/api/notes', {
+      method: 'POST',
+      body: JSON.stringify(note),
+    }),
+  deleteNote: (id: string) =>
+    apiJson<{ ok: boolean; deleted: boolean }>(`/api/notes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };
 
 export interface StreamCallbacks {

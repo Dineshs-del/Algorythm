@@ -1,8 +1,10 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { z } from 'zod';
+import { containsLikelySecret } from './shared/algorythm.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -358,6 +360,46 @@ async function bootstrap() {
       return;
     }
     await streamCoachReply(store, runManualSync, parsed.data.message.trim(), res);
+  });
+
+  api.get('/notes', async (_req, res) => {
+    res.json({ notes: await store.listLearnerNotes(50) });
+  });
+
+  api.post('/notes', async (req, res) => {
+    const schema = z.object({
+      category: z.enum(['goal', 'weak_spot', 'stuck_reason', 'general']).default('general'),
+      content: z.string().trim().min(1).max(500),
+      topic: z.string().trim().max(80).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid learner note payload.' });
+      return;
+    }
+    const { category, content, topic } = parsed.data;
+    if (containsLikelySecret(content) || (topic && containsLikelySecret(topic))) {
+      res.status(400).json({
+        error: "I can't save passwords, tokens, cookies, or API keys in learner notes.",
+      });
+      return;
+    }
+    const now = new Date().toISOString();
+    const note = {
+      id: `note_${crypto.randomUUID()}`,
+      category,
+      content,
+      topic: topic || null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await store.upsertLearnerNote(note);
+    res.status(201).json({ ok: true, note });
+  });
+
+  api.delete('/notes/:id', async (req, res) => {
+    const deleted = await store.deleteLearnerNote(String(req.params.id));
+    res.status(deleted ? 200 : 404).json({ ok: deleted, deleted });
   });
 
   app.use('/api', api);

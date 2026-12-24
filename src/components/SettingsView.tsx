@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -6,8 +6,10 @@ import {
   DownloadCloud,
   LogOut,
   RefreshCw,
+  Trash2,
 } from 'lucide-react';
 import { formatIstTimestamp } from '../../shared/timezone.ts';
+import type { LearnerNote, LearnerNoteCategory } from '../../shared/types.ts';
 import { api, urlBase64ToUint8Array, type AppSummaryResponse } from '../lib/api.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
@@ -36,8 +38,49 @@ export function SettingsView({
   const [importing, setImporting] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [notes, setNotes] = useState<LearnerNote[]>([]);
+  const [notesLoading, setNotesLoading] = useState(true);
+  const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
 
   const topicMap = new Map(topics.map((t) => [t.topicSlug, t.name]));
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .listNotes()
+      .then((res) => {
+        if (active) setNotes(res.notes);
+      })
+      .catch(() => {
+        if (active) setNotes([]);
+      })
+      .finally(() => {
+        if (active) setNotesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleDeleteNote = async (id: string) => {
+    setDeletingNoteId(id);
+    setStatusMsg(null);
+    try {
+      await api.deleteNote(id);
+      setNotes((prev) => prev.filter((n) => n.id !== id));
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Could not delete note.');
+    } finally {
+      setDeletingNoteId(null);
+    }
+  };
+
+  const noteCategoryLabel: Record<LearnerNoteCategory, string> = {
+    goal: 'Goal',
+    weak_spot: 'Weak spot',
+    stuck_reason: 'Got stuck',
+    general: 'Note',
+  };
 
   const moveTopic = (idx: number, delta: -1 | 1) => {
     const nextIdx = idx + delta;
@@ -356,6 +399,46 @@ export function SettingsView({
             </li>
           ))}
         </ol>
+      </section>
+
+      {/* Learner notes */}
+      <section className="rounded-3xl bg-[#FFF9F4] p-6 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)]">
+        <h2 className="text-base font-semibold text-[#3B2112]">Learner notes</h2>
+        <p className="mt-0.5 text-sm text-[#6E4327]">
+          Goals, weak spots, and reasons you got stuck that Algorythm remembers. Secrets are blocked and never stored.
+        </p>
+
+        {notesLoading ? (
+          <p className="mt-4 text-sm text-[#6E4327]">Loading notes…</p>
+        ) : notes.length === 0 ? (
+          <p className="mt-4 text-sm text-[#6E4327]">
+            No notes saved yet. Share a goal or stuck point in Chat and Algorythm will keep track of it here.
+          </p>
+        ) : (
+          <ul className="mt-4 divide-y divide-[#F1DEC9] border-t border-[#F1DEC9]">
+            {notes.map((note) => (
+              <li key={note.id} className="flex items-start justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#9A3808]">
+                    <span>{noteCategoryLabel[note.category]}</span>
+                    {note.topic && <span className="text-[#6E4327]">· {note.topic}</span>}
+                    <span className="text-[#A47958]">· {formatIstTimestamp(note.updatedAt)}</span>
+                  </div>
+                  <p className="mt-1 break-words text-sm text-[#3B2112]">{note.content}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={deletingNoteId === note.id}
+                  onClick={() => void handleDeleteNote(note.id)}
+                  aria-label={`Delete note: ${note.content.slice(0, 30)}`}
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#F6DEC8] text-[#6E4327] hover:bg-[#FCECEB] hover:text-[#991B1B] disabled:opacity-40"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       {/* Server configuration summary */}
