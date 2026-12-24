@@ -2,6 +2,7 @@ import type { CoachStore } from './db-interface.ts';
 import {
   buildScheduledRevision,
   reconcileSolvedAssignments,
+  replacePreSolvedTodayAssignments,
 } from './planner.ts';
 import { getIstDateKey } from './timezone.ts';
 import type {
@@ -348,13 +349,23 @@ export async function runFullImportBatchCore(
 
     const nextSkip = skip + list.questions.length;
     const hasMore = nextSkip < list.total && list.questions.length > 0;
-    const newlyMarked = await reconcileSolvedAssignments(store, nowIso, { solvedMap });
+    const importCompleted = !hasMore;
+    const todayKey = getIstDateKey(new Date(nowIso));
+
+    let replacedSlugs: string[] = [];
+    if (importCompleted) {
+      const replacement = await replacePreSolvedTodayAssignments(store, todayKey, nowIso, {
+        solvedMap,
+        settings,
+      });
+      replacedSlugs = replacement.replacedSlugs;
+    }
 
     await store.updateSettings({
       leetcodeUsername: username,
       profileTotalSolved: profileTotal ?? list.total,
       importCursorSkip: hasMore ? nextSkip : 0,
-      importCompleted: !hasMore,
+      importCompleted,
       authWarning: null,
       lastSuccessfulSyncAt: nowIso,
     });
@@ -374,14 +385,19 @@ export async function runFullImportBatchCore(
       mode: 'full_import',
       fetchedCount: list.questions.length,
       solvedCount: solvedInBatch,
-      newlyMarkedSolved: newlyMarked,
+      newlyMarkedSolved: [],
       failedAttemptSlugs: [],
       hasMore,
       cursorSkip: hasMore ? nextSkip : 0,
       username,
+      totalSolved: list.total,
+      importCompleted,
+      replacedCount: replacedSlugs.length,
       message: hasMore
         ? `Imported ${nextSkip}/${list.total} solved problems from LeetCode.`
-        : `Full import complete (${list.total} solved problems on profile).`,
+        : replacedSlugs.length > 0
+          ? `Full import complete (${list.total} solved problems). Replaced ${replacedSlugs.length} already-solved item(s) on Today.`
+          : `Full import complete (${list.total} solved problems on profile).`,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

@@ -14,11 +14,22 @@ import type { AvatarMood, DailyAssignment } from '../../shared/types.ts';
 import { api, type AppSummaryResponse } from '../lib/api.ts';
 import { openExternalInTelegram } from '../lib/telegram-miniapp.ts';
 
+interface ImportProgressState {
+  running: boolean;
+  imported: number;
+  total: number | null;
+  error: string | null;
+  statusMessage: string | null;
+  interrupted: boolean;
+}
+
 interface TodayViewProps {
   data: AppSummaryResponse;
   buddyMood: AvatarMood;
   buddyLine: string;
   bunnyAnchorRef: React.RefObject<HTMLDivElement | null>;
+  importState: ImportProgressState;
+  onResumeImport: () => void;
   onRefresh: () => Promise<void>;
   onSyncNow: () => Promise<void>;
   syncing: boolean;
@@ -47,6 +58,8 @@ export function TodayView({
   buddyMood,
   buddyLine,
   bunnyAnchorRef,
+  importState,
+  onResumeImport,
   onRefresh,
   onSyncNow,
   syncing,
@@ -219,7 +232,101 @@ export function TodayView({
       )}
 
       {/* Daily Problem Cards (solved on LeetCode, no in-app editor) */}
-      {activeItems.length === 0 ? (
+      {!data.settings.importCompleted && activeItems.length === 0 ? (
+        <section
+          aria-label="LeetCode history import progress"
+          className="rounded-3xl bg-[#FFF9F4] p-5 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)] sm:p-7"
+        >
+          {(() => {
+            const imported =
+              importState.imported > 0 ? importState.imported : data.settings.importCursorSkip;
+            const total = importState.total ?? data.settings.profileTotalSolved;
+            const pct =
+              total && total > 0 ? Math.min(100, Math.round((imported / total) * 100)) : null;
+
+            if (!data.capabilities.leetcodeConfigured) {
+              return (
+                <>
+                  <p className="text-base font-semibold text-[#3B2112]">
+                    Connect LeetCode to build today&apos;s plan
+                  </p>
+                  <p className="mt-1.5 text-sm text-[#6E4327]">
+                    I hold off on picking problems until your solved history is imported so you never get ones you already finished.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onNavigateSettings}
+                    className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A]"
+                  >
+                    <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+                    Open settings
+                  </button>
+                </>
+              );
+            }
+
+            return (
+              <>
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-base font-semibold text-[#3B2112]">
+                    {importState.running
+                      ? 'Importing your LeetCode history…'
+                      : importState.interrupted
+                        ? 'Import paused'
+                        : 'Ready to import your LeetCode history'}
+                  </p>
+                  {total != null && total > 0 && (
+                    <span className="shrink-0 text-sm font-semibold text-[#9A3808] tabular-nums">
+                      {imported}/{total}
+                      {pct != null ? ` (${pct}%)` : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-[#F5DECB]"
+                  role="progressbar"
+                  aria-valuenow={pct ?? undefined}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className={`h-full rounded-full bg-[#BF490E] transition-all duration-300 ${
+                      pct == null && importState.running ? 'w-1/3 animate-pulse' : ''
+                    }`}
+                    style={pct != null ? { width: `${Math.max(4, pct)}%` } : undefined}
+                  />
+                </div>
+
+                <p className="mt-2.5 text-sm text-[#6E4327]">
+                  {importState.statusMessage ||
+                    "Today's plan will appear automatically as soon as your solved problems finish importing so you don't get repeats."}
+                </p>
+
+                {importState.error && (
+                  <p
+                    role="alert"
+                    className="mt-3 rounded-2xl bg-[#FCECEB] px-3.5 py-2.5 text-sm text-[#991B1B]"
+                  >
+                    {importState.error}
+                  </p>
+                )}
+
+                {!importState.running && (
+                  <button
+                    type="button"
+                    onClick={onResumeImport}
+                    className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A]"
+                  >
+                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                    {imported > 0 ? `Resume import (${imported}${total ? `/${total}` : ''})` : 'Start import'}
+                  </button>
+                )}
+              </>
+            );
+          })()}
+        </section>
+      ) : activeItems.length === 0 ? (
         <div className="rounded-3xl bg-[#FFF9F4] p-8 text-center shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)]">
           <p className="text-base font-semibold text-[#3B2112]">No active problems left for today</p>
           <p className="mt-1.5 text-sm text-[#6E4327]">

@@ -38,6 +38,8 @@ import {
   finalizeWeekAndPlanNext,
   markProblemHard,
   reconcileSolvedAssignments,
+  replacePreSolvedTodayAssignments,
+  searchSolvedProblems,
   setWeekTopicAndReplan,
   skipTodayProblems,
   swapAssignedProblem,
@@ -80,6 +82,8 @@ import worker from '../worker/index.ts';
 async function makeTestStore(): Promise<SqliteCoachStore> {
   const store = new SqliteCoachStore(':memory:');
   await store.ensureSeeded();
+  // Offline planner unit tests assume initial LeetCode import has already completed.
+  await store.updateSettings({ importCompleted: true });
   return store;
 }
 
@@ -792,7 +796,7 @@ test('D1 free-plan query budgets and sync invariants', async () => {
 
     // 7. Whole scheduled() handler during a reminder window (with 40 new submissions)
     const nowIstTime = getIstTimeString(new Date());
-    await store.updateSettings({ morningReminderTime: nowIstTime });
+    await store.updateSettings({ morningReminderTime: nowIstTime, importCompleted: true });
     const cronSubs = Array.from({ length: 40 }, (_, i) => ({
       id: `sub_cron_${i + 1}`,
       title: `Cron Problem ${i + 1}`,
@@ -2142,5 +2146,358 @@ test('Telegram webhook secret, private chat guard, initData HMAC validation, ded
     store.close();
   }
 });
+
+test('Full import gating, resumable batches, pre-solved replacement, and solved-problem search tool', async () => {
+  const db = createCountingD1();
+  const store = new D1CoachStore(db);
+  await store.ensureSeeded();
+  const todayKey = getIstDateKey();
+  const todayStartIso = new Date().toISOString();
+
+  // 1. Before initial full import completes, daily plan must NOT be created
+  const initialSettings = await store.getSettings();
+  assert.equal(initialSettings.importCompleted, false);
+  const gatedToday = await ensureDailyPlan(store, todayKey, todayStartIso);
+  assert.equal(gatedToday.length, 0);
+  assert.equal((await store.listAssignmentsByDate(todayKey)).length, 0);
+
+  // Switching week topic before import completes updates topic without assigning problems
+  const gatedTopicSwitch = await setWeekTopicAndReplan(store, 'strings', todayKey, todayStartIso);
+  assert.equal(gatedTopicSwitch.plan.topicSlug, 'strings');
+  assert.equal(gatedTopicSwitch.today.length, 0);
+
+  // get_today tool reports import-in-progress state instead of creating problems
+  const stubSync = async () => ({
+    ok: true,
+    status: 'ok' as const,
+    mode: 'manual' as const,
+    fetchedCount: 0,
+    solvedCount: 0,
+    newlyMarkedSolved: [],
+    failedAttemptSlugs: [],
+    hasMore: false,
+    cursorSkip: 0,
+    message: 'ok',
+  });
+  const toolBefore = await executeCoachTool('get_today', {}, { store, runSync: stubSync });
+  assert.equal(toolBefore.ok, true);
+  assert.equal((toolBefore.data as { importCompleted?: boolean }).importCompleted, false);
+  assert.equal((toolBefore.data as { problems: unknown[] }).problems.length, 0);
+
+  // Telegram /today shows import progress message before import finishes
+  const tgBefore = formatTodayTelegram(todayKey, 'Strings', [], {
+    importCompleted: false,
+    importCursorSkip: 50,
+    profileTotalSolved: 150,
+  });
+  assert.match(tgBefore.text, /Importing your LeetCode history/i);
+  assert.match(tgBefore.text, /50 of 150/);
+
+  // 2. Seed pre-existing Today assignments (simulating the user's bug before this fix):
+  //    - valid-anagram: `new`, pending -> solved earlier (in batch 1) => MUST BE REPLACED
+  //    - ransom-note: `carry_over`, pending -> solved earlier (in batch 2) => MUST BE REPLACED
+  //    - isomorphic-strings: `new`, solved today => MUST BE KEPT
+  //    - longest-substring-without-repeating-characters: `revision`, pending -> solved earlier => MUST BE KEPT
+  await store.upsertProblemsBulk([
+    {
+      slug: 'isomorphic-strings',
+      frontendId: 205,
+      title: 'Isomorphic Strings',
+      difficulty: 'Easy',
+      topicTags: ['string', 'hash-table'],
+      paidOnly: false,
+      curatedTopic: 'strings',
+      curatedPattern: 'Hash Map',
+      curatedOrder: null,
+      validatedAt: todayStartIso,
+    },
+  ]);
+  await store.upsertSolvedRecord({
+    slug: 'isomorphic-strings',
+    status: 'solved',
+    firstAcceptedAt: todayStartIso,
+    lastAcceptedAt: todayStartIso,
+    failedAttempts: 0,
+    lastFailedAt: null,
+    updatedAt: todayStartIso,
+  });
+  const rev = {
+    id: 'rev_keep_1',
+    slug: 'longest-substring-without-repeating-characters',
+    stage: 1,
+    dueDate: todayKey,
+    scheduledAt: addDays(todayKey, -3) + 'T10:00:00.000Z',
+    reason: 'marked_hard' as const,
+    status: 'assigned' as const,
+    completedAt: null,
+  };
+  await store.upsertRevision(rev);
+  await store.upsertAssignmentsBulk([
+    {
+      id: 'a_presolved_new',
+      dateKey: todayKey,
+      slug: 'valid-anagram',
+      source: 'new',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: todayStartIso,
+      completedAt: null,
+      position: 0,
+      notes: null,
+    },
+    {
+      id: 'a_presolved_carry',
+      dateKey: todayKey,
+      slug: 'ransom-note',
+      source: 'carry_over',
+      status: 'pending',
+      carryOverFrom: addDays(todayKey, -1),
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: todayStartIso,
+      completedAt: null,
+      position: 1,
+      notes: null,
+    },
+    {
+      id: 'a_solved_today',
+      dateKey: todayKey,
+      slug: 'isomorphic-strings',
+      source: 'new',
+      status: 'solved',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: todayStartIso,
+      completedAt: todayStartIso,
+      position: 2,
+      notes: null,
+    },
+    {
+      id: 'a_revision_keep',
+      dateKey: todayKey,
+      slug: rev.slug,
+      source: 'revision',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: rev.id,
+      revisionStage: 1,
+      scheduledAt: rev.scheduledAt,
+      completedAt: null,
+      position: 3,
+      notes: 'Revision stage 1 (3d)',
+    },
+  ]);
+
+  // Set dailyTarget to 3 so we can test filling replaced slots cleanly:
+  // Kept active = 2 (isomorphic-strings solved today + revision), so 1 fresh unsolved problem fills to 3.
+  await store.updateSettings({ dailyTarget: 3 });
+
+  // 3. Run resumable 2-batch full import (batchSize=2, total=4 solved problems)
+  const allAc = [
+    {
+      frontendQuestionId: '242',
+      title: 'Valid Anagram',
+      titleSlug: 'valid-anagram',
+      difficulty: 'Easy',
+      paidOnly: false,
+      status: 'ac',
+      topicTags: [{ slug: 'string', name: 'String' }, { slug: 'hash-table', name: 'Hash Table' }],
+    },
+    {
+      frontendQuestionId: '3',
+      title: 'Longest Substring Without Repeating Characters',
+      titleSlug: 'longest-substring-without-repeating-characters',
+      difficulty: 'Medium',
+      paidOnly: false,
+      status: 'ac',
+      topicTags: [{ slug: 'sliding-window', name: 'Sliding Window' }, { slug: 'string', name: 'String' }],
+    },
+    {
+      frontendQuestionId: '383',
+      title: 'Ransom Note',
+      titleSlug: 'ransom-note',
+      difficulty: 'Easy',
+      paidOnly: false,
+      status: 'ac',
+      topicTags: [{ slug: 'string', name: 'String' }, { slug: 'hash-table', name: 'Hash Table' }],
+    },
+    {
+      frontendQuestionId: '205',
+      title: 'Isomorphic Strings',
+      titleSlug: 'isomorphic-strings',
+      difficulty: 'Easy',
+      paidOnly: false,
+      status: 'ac',
+      topicTags: [{ slug: 'string', name: 'String' }, { slug: 'hash-table', name: 'Hash Table' }],
+    },
+  ];
+  const seenSkips: number[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+      query: string;
+      variables?: { skip?: number; limit?: number };
+    };
+    if (parsed.query.includes('userStatus')) {
+      return new Response(JSON.stringify({ data: { userStatus: { isSignedIn: true, username: 'demo' } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (parsed.query.includes('userProblemsSolved')) {
+      return new Response(
+        JSON.stringify({
+          data: { matchedUser: { submitStatsGlobal: { acSubmissionNum: [{ difficulty: 'All', count: 4 }] } } },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    const skip = parsed.variables?.skip ?? 0;
+    const limit = parsed.variables?.limit ?? 2;
+    seenSkips.push(skip);
+    return new Response(
+      JSON.stringify({
+        data: {
+          problemsetQuestionList: {
+            total: allAc.length,
+            questions: allAc.slice(skip, skip + limit),
+          },
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    // Batch 1 (imports 2/4, pauses with cursorSkip=2, importCompleted=false)
+    db.resetQueryCount();
+    const b1 = await runFullImportBatchCore(store, { session: 'fake' }, { batchSize: 2 });
+    assert.equal(b1.ok, true);
+    assert.equal(b1.hasMore, true);
+    assert.equal(b1.cursorSkip, 2);
+    assert.equal(b1.totalSolved, 4);
+    assert.equal(b1.importCompleted, false);
+    assert.ok(db.getQueryCount() <= 40, `Batch 1 D1 queries ${db.getQueryCount()} exceeded budget`);
+
+    // Must NOT have replaced/reconciled prematurely while import is still incomplete
+    assert.equal((await store.getAssignment('a_presolved_new'))?.status, 'pending');
+    assert.equal((await store.getSettings()).importCursorSkip, 2);
+    assert.equal((await store.getSettings()).importCompleted, false);
+
+    // Batch 2 (resumes automatically at skip=2, finishes import, replaces pre-solved today items!)
+    db.resetQueryCount();
+    const b2 = await runFullImportBatchCore(store, { session: 'fake' }, { batchSize: 2 });
+    assert.equal(b2.ok, true);
+    assert.equal(b2.hasMore, false);
+    assert.equal(b2.cursorSkip, 0);
+    assert.equal(b2.importCompleted, true);
+    assert.equal(b2.replacedCount, 2);
+    assert.deepEqual(seenSkips, [0, 2]);
+    assert.ok(db.getQueryCount() <= 40, `Batch 2 D1 queries ${db.getQueryCount()} exceeded budget`);
+
+    const finalSettings = await store.getSettings();
+    assert.equal(finalSettings.importCompleted, true);
+    assert.equal(finalSettings.importCursorSkip, 0);
+
+    // Verify replacement rules strictly:
+    const afterToday = await store.listAssignmentsByDate(todayKey);
+    const afterSlugs = new Set(afterToday.map((a) => a.slug));
+    assert.ok(!afterSlugs.has('valid-anagram'), 'Pre-solved new problem must be replaced');
+    assert.ok(!afterSlugs.has('ransom-note'), 'Pre-solved carry-over problem must be replaced');
+    assert.ok(afterSlugs.has('isomorphic-strings'), 'Problem solved today must be kept');
+    assert.ok(
+      afterSlugs.has('longest-substring-without-repeating-characters'),
+      'Revision must be kept even though solved earlier'
+    );
+    assert.equal(afterToday.length, 3, 'Should fill back up to dailyTarget=3 with 1 fresh unsolved problem');
+
+    // Direct test: replacePreSolvedTodayAssignments also replaces a status:'solved' item solved on an earlier day
+    const earlierDayIso = addDays(todayKey, -5) + 'T10:00:00.000Z';
+    await store.upsertSolvedRecord({
+      slug: 'two-sum',
+      status: 'solved',
+      firstAcceptedAt: earlierDayIso,
+      lastAcceptedAt: earlierDayIso,
+      failedAttempts: 0,
+      lastFailedAt: null,
+      updatedAt: earlierDayIso,
+    });
+    await store.upsertAssignment({
+      id: 'a_old_solved_flag',
+      dateKey: todayKey,
+      slug: 'two-sum',
+      source: 'new',
+      status: 'solved',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: todayStartIso,
+      completedAt: earlierDayIso,
+      position: 0,
+      notes: null,
+    });
+    const r2 = await replacePreSolvedTodayAssignments(store, todayKey, todayStartIso);
+    assert.deepEqual(r2.replacedSlugs, ['two-sum']);
+    assert.ok(!r2.today.some((a) => a.slug === 'two-sum'));
+
+    // 4. Read-only search_solved_problems tool: filter by name, topic, difficulty, and limit
+    db.resetQueryCount();
+    const byName = await executeCoachTool(
+      'search_solved_problems',
+      { query: 'anagram' },
+      { store, runSync: stubSync }
+    );
+    assert.equal(byName.ok, true);
+    assert.equal(db.getQueryCount(), 2, 'search_solved_problems must use only 2 D1 queries');
+    const byNameData = byName.data as { totalMatches: number; problems: Array<{ slug: string }> };
+    assert.equal(byNameData.totalMatches, 1);
+    assert.equal(byNameData.problems[0].slug, 'valid-anagram');
+
+    const byTopicDiffLimit = await searchSolvedProblems(store, {
+      topic: 'strings',
+      difficulty: 'Easy',
+      limit: 2,
+    });
+    assert.equal(byTopicDiffLimit.totalMatches, 3); // valid-anagram, ransom-note, isomorphic-strings
+    assert.equal(byTopicDiffLimit.returned, 2);
+    assert.equal(byTopicDiffLimit.truncated, true);
+    assert.equal(byTopicDiffLimit.problems[0].slug, 'isomorphic-strings', 'Most recently accepted first');
+
+    const byMedium = await searchSolvedProblems(store, {
+      topic: 'sliding window',
+      difficulty: 'Medium',
+    });
+    assert.equal(byMedium.totalMatches, 1);
+    assert.equal(byMedium.problems[0].slug, 'longest-substring-without-repeating-characters');
+
+    // Attempted (unsolved) problems must NOT appear
+    await store.upsertSolvedRecord({
+      slug: 'group-anagrams',
+      status: 'attempted',
+      firstAcceptedAt: null,
+      lastAcceptedAt: null,
+      failedAttempts: 2,
+      lastFailedAt: todayStartIso,
+      updatedAt: todayStartIso,
+    });
+    const noAttempted = await searchSolvedProblems(store, { query: 'group' });
+    assert.equal(noAttempted.totalMatches, 0);
+
+    // Invalid limit rejected cleanly by zod
+    const badLimit = await executeCoachTool(
+      'search_solved_problems',
+      { limit: 100 },
+      { store, runSync: stubSync }
+    );
+    assert.equal(badLimit.ok, false);
+  } finally {
+    globalThis.fetch = realFetch;
+    db.close();
+  }
+});
+
 
 

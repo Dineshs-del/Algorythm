@@ -163,7 +163,7 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
     if (!needMorning && !needEvening && !needSunday) return;
 
     // 2. Morning reminder (default 08:00 IST): Today's problems + idle-tier voice
-    if (needMorning) {
+    if (needMorning && settings.importCompleted) {
       const key = buildReminderDedupeKey('morning', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const [weekPlan, today] = await Promise.all([
@@ -183,7 +183,7 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
     }
 
     // 3. Evening check-in (default 21:00 IST): sync first, ask what was learned/built + idle-tier voice
-    if (needEvening) {
+    if (needEvening && settings.importCompleted) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!recentKeys.includes(key)) {
         if (isLeetCodeConfigured() && !syncResult) {

@@ -6,6 +6,7 @@ import {
   ensureDailyPlan,
   ensureWeeklyPlan,
   markProblemHard,
+  searchSolvedProblems,
   setWeekTopicAndReplan,
   skipTodayProblems,
   swapAssignedProblem,
@@ -252,6 +253,39 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     }),
     mutates: true,
   },
+  {
+    name: 'search_solved_problems',
+    description: "Read-only search of the user's solved LeetCode problems by name/slug, topic, and/or difficulty, with a result limit.",
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional substring to match against problem title, slug, or number (e.g. "anagram", "242").',
+        },
+        topic: {
+          type: 'string',
+          description: 'Optional topic, tag, or pattern (e.g. "strings", "hash-table", "sliding window").',
+        },
+        difficulty: {
+          type: 'string',
+          enum: ['Easy', 'Medium', 'Hard'],
+          description: 'Optional difficulty filter.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of matching solved problems to return (1 to 25, default 10).',
+        },
+      },
+    },
+    zodSchema: z.object({
+      query: z.string().max(100).optional(),
+      topic: z.string().max(80).optional(),
+      difficulty: z.enum(['Easy', 'Medium', 'Hard']).optional(),
+      limit: z.number().int().min(1).max(25).optional(),
+    }),
+    mutates: false,
+  },
 ];
 
 export const GEMINI_FUNCTION_TOOLS = TOOL_DEFINITIONS.map((tool) => ({
@@ -301,8 +335,11 @@ export async function executeCoachTool(
   try {
     switch (def.name) {
       case 'get_today': {
-        const items = await ensureDailyPlan(ctx.store, todayKey);
-        const weekPlan = await ensureWeeklyPlan(ctx.store, todayKey);
+        const [items, weekPlan, settings] = await Promise.all([
+          ensureDailyPlan(ctx.store, todayKey),
+          ensureWeeklyPlan(ctx.store, todayKey),
+          ctx.store.getSettings(),
+        ]);
         const compact = items.map((a) => ({
           id: a.id,
           slug: a.slug,
@@ -316,9 +353,30 @@ export async function executeCoachTool(
           revisionStage: a.revisionStage,
           url: `https://leetcode.com/problems/${a.slug}/`,
         }));
+        if (!settings.importCompleted && compact.length === 0) {
+          return {
+            ok: true,
+            data: {
+              dateIst: todayKey,
+              weekTopic: weekPlan.topicName,
+              importCompleted: false,
+              importCursorSkip: settings.importCursorSkip,
+              profileTotalSolved: settings.profileTotalSolved,
+              problems: [],
+            },
+            summary: settings.profileTotalSolved
+              ? `LeetCode history import in progress (${settings.importCursorSkip}/${settings.profileTotalSolved})`
+              : 'Waiting for initial LeetCode history import before building today’s plan',
+          };
+        }
         return {
           ok: true,
-          data: { dateIst: todayKey, weekTopic: weekPlan.topicName, problems: compact },
+          data: {
+            dateIst: todayKey,
+            weekTopic: weekPlan.topicName,
+            importCompleted: settings.importCompleted,
+            problems: compact,
+          },
           summary: `Loaded ${compact.length} problems for today (${weekPlan.topicName})`,
         };
       }
@@ -622,6 +680,24 @@ export async function executeCoachTool(
           data: entry,
           summary: `Logged weekly skip day for ${todayKey}`,
           changedEntity: `Used this week's skip day (${todayKey})`,
+        };
+      }
+
+      case 'search_solved_problems': {
+        const args = parsed.data as {
+          query?: string;
+          topic?: string;
+          difficulty?: 'Easy' | 'Medium' | 'Hard';
+          limit?: number;
+        };
+        const result = await searchSolvedProblems(ctx.store, args);
+        return {
+          ok: true,
+          data: result,
+          summary:
+            result.totalMatches === 0
+              ? 'No matching solved problems found'
+              : `Found ${result.totalMatches} solved problem(s) (showing ${result.returned})`,
         };
       }
     }

@@ -54,21 +54,51 @@ function storeLastSyncMs(ms: number): void {
 function deriveBuddyState(params: {
   today: DailyAssignment[];
   syncing: boolean;
+  importing: boolean;
+  importInterrupted: boolean;
+  importPending: boolean;
   recentSolveBoost: boolean;
   screen: AppScreen;
   chatMood: AvatarMood;
 }): { mood: AvatarMood; line: string; bubble: string | null } {
-  const { today, syncing, recentSolveBoost, screen, chatMood } = params;
+  const {
+    today,
+    syncing,
+    importing,
+    importInterrupted,
+    importPending,
+    recentSolveBoost,
+    screen,
+    chatMood,
+  } = params;
   const activeItems = today.filter((a) => a.status !== 'skipped');
   const pendingCount = activeItems.filter((a) => a.status === 'pending').length;
   const hasCarryOver = activeItems.some((a) => a.status === 'pending' && a.source === 'carry_over');
   const istMinutes = getIstMinutesOfDay(new Date());
 
-  if (screen === 'chat' && !syncing && !recentSolveBoost) {
+  if (screen === 'chat' && !syncing && !importing && !recentSolveBoost) {
     return {
       mood: chatMood,
       line: '',
       bubble: null,
+    };
+  }
+
+  if (importing) {
+    return {
+      mood: 'thinking',
+      line: 'Importing your LeetCode history so I skip what you already solved…',
+      bubble: 'Importing history…',
+    };
+  }
+
+  if (importPending && activeItems.length === 0) {
+    return {
+      mood: importInterrupted ? 'nudge' : 'waiting',
+      line: importInterrupted
+        ? 'History import paused—tap Resume and I will pick up where we left off.'
+        : 'Once your LeetCode history is imported, I will line up fresh unsolved problems.',
+      bubble: importInterrupted ? 'Import paused' : null,
     };
   }
 
@@ -141,6 +171,21 @@ function CoachApp() {
   const [summary, setSummary] = useState<AppSummaryResponse | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [importState, setImportState] = useState<{
+    running: boolean;
+    imported: number;
+    total: number | null;
+    error: string | null;
+    statusMessage: string | null;
+    interrupted: boolean;
+  }>({
+    running: false,
+    imported: 0,
+    total: null,
+    error: null,
+    statusMessage: null,
+    interrupted: false,
+  });
   const [recentSolveBoost, setRecentSolveBoost] = useState(false);
   const [chatMood, setChatMood] = useState<AvatarMood>('waiting');
   const [error, setError] = useState<string | null>(null);
@@ -152,6 +197,16 @@ function CoachApp() {
   const syncingRef = useRef(false);
   const solveBoostTimerRef = useRef<number>(0);
   const tgAutoLoginAttemptedRef = useRef(false);
+  const autoImportActiveRef = useRef(false);
+  const autoImportStoppedByErrorRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     return initTelegramMiniApp();
@@ -284,10 +339,116 @@ function CoachApp() {
     [loadSummary, triggerSolveBoost]
   );
 
-  // When returning to the app, refresh summary and auto-sync LeetCode at most once every 5 minutes
-  // without blocking the screen.
+  const runFullImportLoop = useCallback(async () => {
+    if (autoImportActiveRef.current) return;
+    autoImportActiveRef.current = true;
+    autoImportStoppedByErrorRef.current = false;
+
+    setImportState((prev) => ({
+      ...prev,
+      running: true,
+      error: null,
+      interrupted: false,
+      statusMessage: 'Starting LeetCode history import…',
+    }));
+
+    try {
+      let keepGoing = true;
+      while (keepGoing && mountedRef.current) {
+        const res = await api.fullImportBatch(false);
+        if (!mountedRef.current) break;
+
+        if (!res.ok) {
+          autoImportStoppedByErrorRef.current = true;
+          setImportState((prev) => ({
+            ...prev,
+            running: false,
+            error: res.message || 'Import paused due to an error.',
+            interrupted: true,
+            statusMessage: null,
+          }));
+          return;
+        }
+
+        const total =
+          typeof res.totalSolved === 'number' && res.totalSolved >= 0
+            ? res.totalSolved
+            : null;
+        const imported = res.hasMore ? res.cursorSkip : (total ?? res.cursorSkip);
+
+        setImportState({
+          running: res.hasMore,
+          imported,
+          total,
+          error: null,
+          statusMessage: res.message,
+          interrupted: false,
+        });
+
+        setSummary((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              importCursorSkip: res.hasMore ? res.cursorSkip : 0,
+              importCompleted: !res.hasMore,
+              profileTotalSolved: total ?? prev.settings.profileTotalSolved,
+            },
+          };
+        });
+
+        if (res.hasMore) {
+          await new Promise((resolve) => window.setTimeout(resolve, 400));
+        } else {
+          keepGoing = false;
+        }
+      }
+
+      if (mountedRef.current) {
+        await loadSummary({ silent: false });
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      autoImportStoppedByErrorRef.current = true;
+      setImportState((prev) => ({
+        ...prev,
+        running: false,
+        error: err instanceof Error ? err.message : 'Import was interrupted. Tap Resume to continue.',
+        interrupted: true,
+        statusMessage: null,
+      }));
+    } finally {
+      autoImportActiveRef.current = false;
+    }
+  }, [loadSummary]);
+
+  // After login, automatically run resumable full-import batches until complete.
   useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (
+      !auth?.authenticated ||
+      !summary ||
+      summary.settings.importCompleted ||
+      !summary.capabilities.leetcodeConfigured ||
+      !isOnline ||
+      autoImportActiveRef.current ||
+      autoImportStoppedByErrorRef.current
+    ) {
+      return;
+    }
+    void runFullImportLoop();
+  }, [
+    auth?.authenticated,
+    summary?.settings.importCompleted,
+    summary?.capabilities.leetcodeConfigured,
+    isOnline,
+    runFullImportLoop,
+  ]);
+
+  // When returning to the app, refresh summary and auto-sync LeetCode at most once every 5 minutes
+  // without blocking the screen. Skip while initial full import is still pending.
+  useEffect(() => {
+    if (!auth?.authenticated || !summary?.settings.importCompleted) return;
     let debounceTimer = 0;
 
     const onReturn = () => {
@@ -323,6 +484,7 @@ function CoachApp() {
   }, [
     auth?.authenticated,
     isOnline,
+    summary?.settings.importCompleted,
     summary?.capabilities.leetcodeConfigured,
     summary?.settings.lastSuccessfulSyncAt,
     handleSyncNow,
@@ -331,6 +493,7 @@ function CoachApp() {
 
   const handleLogout = async () => {
     tgAutoLoginAttemptedRef.current = true;
+    autoImportStoppedByErrorRef.current = true;
     await api.logout();
     setSummary(null);
     await checkAuth();
@@ -341,11 +504,23 @@ function CoachApp() {
       deriveBuddyState({
         today: summary?.today ?? [],
         syncing,
+        importing: importState.running,
+        importInterrupted: importState.interrupted,
+        importPending: Boolean(summary && !summary.settings.importCompleted),
         recentSolveBoost,
         screen,
         chatMood,
       }),
-    [summary?.today, syncing, recentSolveBoost, screen, chatMood]
+    [
+      summary?.today,
+      summary?.settings.importCompleted,
+      syncing,
+      importState.running,
+      importState.interrupted,
+      recentSolveBoost,
+      screen,
+      chatMood,
+    ]
   );
 
   if (!auth) {
@@ -477,6 +652,11 @@ function CoachApp() {
                   buddyMood={buddy.mood}
                   buddyLine={buddy.line}
                   bunnyAnchorRef={todayBunnyAnchorRef}
+                  importState={importState}
+                  onResumeImport={() => {
+                    autoImportStoppedByErrorRef.current = false;
+                    void runFullImportLoop();
+                  }}
                   onRefresh={() => loadSummary()}
                   onSyncNow={() => handleSyncNow()}
                   syncing={syncing}

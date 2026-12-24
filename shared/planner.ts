@@ -1,6 +1,6 @@
 import { buildWeeklyReview } from './algorythm.ts';
 import type { CoachStore } from './db-interface.ts';
-import { DEFAULT_TOPICS, TOPIC_TAG_ALIASES } from './seed.ts';
+import { DEFAULT_TOPICS, TOPIC_TAG_ALIASES, resolveTopicSlug } from './seed.ts';
 import { addDays, diffDays, getIstDateKey, getWeekStartIst } from './timezone.ts';
 import type {
   CoachSettings,
@@ -347,6 +347,11 @@ export async function ensureDailyPlan(
     return hydrateAssignments(store, existing);
   }
 
+  // Never generate a new daily plan before the first full LeetCode import finishes.
+  if (!settings.importCompleted) {
+    return [];
+  }
+
   const [problems, solvedList, carryCandidates, dueRevisions] = await Promise.all([
     store.listProblems(),
     store.listSolvedRecords(),
@@ -511,11 +516,19 @@ export async function setWeekTopicAndReplan(
   };
   await store.upsertWeeklyPlan(plan);
 
+  const settings = await store.getSettings();
+  if (!settings.importCompleted) {
+    const existingHydrated = await hydrateAssignments(
+      store,
+      await store.listAssignmentsByDate(dateKey)
+    );
+    return { plan, today: existingHydrated, replacedCount: 0 };
+  }
+
   const todayExisting = await store.listAssignmentsByDate(dateKey);
   const problems = await store.listProblems();
   const solvedList = await store.listSolvedRecords();
   const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
-  const settings = await store.getSettings();
   const targetCount = Math.min(3, Math.max(2, settings.dailyTarget || 3));
 
   const kept: DailyAssignment[] = [];
@@ -559,6 +572,251 @@ export async function setWeekTopicAndReplan(
 
   const hydrated = await hydrateAssignments(store, await store.listAssignmentsByDate(dateKey));
   return { plan, today: hydrated, replacedCount };
+}
+
+/**
+ * Replaces today's `new` or `carry_over` assignments that were already solved before today.
+ * Strictly preserves:
+ * - all `revision` assignments (pending or solved)
+ * - any problem solved today (lastAcceptedAt on `dateKey` IST)
+ * - skipped assignment history
+ */
+export async function replacePreSolvedTodayAssignments(
+  store: CoachStore,
+  dateKey: string = getIstDateKey(),
+  nowIso: string = new Date().toISOString(),
+  preloaded?: {
+    solvedMap?: Map<string, SolvedRecord>;
+    settings?: CoachSettings;
+    weekPlan?: WeeklyPlan;
+  }
+): Promise<{ replacedSlugs: string[]; addedSlugs: string[]; today: DailyAssignment[] }> {
+  const todayExisting = await store.listAssignmentsByDate(dateKey);
+  if (todayExisting.length === 0) {
+    return { replacedSlugs: [], addedSlugs: [], today: [] };
+  }
+
+  const settings = preloaded?.settings ?? (await store.getSettings());
+  const solvedMap = new Map<string, SolvedRecord>(preloaded?.solvedMap ?? []);
+  const allSolved = await store.listSolvedRecords();
+  for (const rec of allSolved) {
+    if (!solvedMap.has(rec.slug)) solvedMap.set(rec.slug, rec);
+  }
+
+  const isSolvedEarlier = (item: DailyAssignment): boolean => {
+    if (item.source === 'revision' || item.status === 'skipped') return false;
+    const rec = solvedMap.get(item.slug);
+    if (!rec || rec.status !== 'solved') return false;
+    // Keep problems with an accepted submission recorded on today's IST date.
+    if (rec.lastAcceptedAt && getIstDateKey(new Date(rec.lastAcceptedAt)) === dateKey) {
+      return false;
+    }
+    return true;
+  };
+
+  const toReplace = todayExisting.filter(isSolvedEarlier);
+  if (toReplace.length === 0) {
+    const hydrated = await hydrateAssignments(store, todayExisting, { solvedMap });
+    return { replacedSlugs: [], addedSlugs: [], today: hydrated };
+  }
+
+  const replaceIds = new Set(toReplace.map((a) => a.id));
+  const kept = todayExisting.filter((a) => !replaceIds.has(a.id));
+  const usedSlugs = new Set<string>(kept.map((a) => a.slug));
+  const replacedSlugs = toReplace.map((a) => a.slug);
+
+  const [weekPlan, problems] = await Promise.all([
+    preloaded?.weekPlan
+      ? Promise.resolve(preloaded.weekPlan)
+      : ensureWeeklyPlan(store, dateKey, { settings }),
+    store.listProblems(),
+  ]);
+
+  for (const item of toReplace) {
+    await store.deleteAssignment(item.id);
+  }
+
+  const targetCount = Math.min(3, Math.max(2, settings.dailyTarget || 3));
+  const keptActiveCount = kept.filter((k) => k.status !== 'skipped').length;
+  const needed = Math.max(0, Math.min(3, targetCount) - keptActiveCount);
+  const candidates = selectCandidatesForTopic(weekPlan.topicSlug, problems, solvedMap, usedSlugs);
+
+  const replacements: DailyAssignment[] = [];
+  const usedPositions = new Set(kept.filter((k) => k.status !== 'skipped').map((k) => k.position));
+  const freePositions = toReplace
+    .map((r) => r.position)
+    .sort((a, b) => a - b)
+    .filter((p) => !usedPositions.has(p));
+
+  for (let i = 0; i < Math.min(needed, candidates.length); i++) {
+    const pos = freePositions[i] ?? keptActiveCount + i;
+    replacements.push({
+      id: makeId('asgn'),
+      dateKey,
+      slug: candidates[i].slug,
+      source: 'new',
+      status: 'pending',
+      carryOverFrom: null,
+      revisionId: null,
+      revisionStage: null,
+      scheduledAt: nowIso,
+      completedAt: null,
+      position: pos,
+      notes: null,
+    });
+  }
+
+  if (replacements.length > 0) {
+    await store.upsertAssignmentsBulk(replacements);
+  }
+
+  const problemMap = new Map(problems.map((p) => [p.slug, p]));
+  const finalList = await hydrateAssignments(store, [...kept, ...replacements], {
+    problemMap,
+    solvedMap,
+  });
+
+  return {
+    replacedSlugs,
+    addedSlugs: replacements.map((r) => r.slug),
+    today: finalList,
+  };
+}
+
+export interface SearchSolvedProblemsOptions {
+  query?: string;
+  topic?: string;
+  difficulty?: 'Easy' | 'Medium' | 'Hard';
+  limit?: number;
+}
+
+export interface SolvedProblemSearchResult {
+  totalMatches: number;
+  returned: number;
+  limit: number;
+  truncated: boolean;
+  problems: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string;
+    difficulty: 'Easy' | 'Medium' | 'Hard';
+    topics: string[];
+    pattern: string | null;
+    lastAcceptedAt: string | null;
+    url: string;
+  }>;
+}
+
+/**
+ * Pure read-only search over the user's solved problems by name/slug, topic, and difficulty.
+ * Uses only bulk reads (listSolvedRecords + listProblems) to stay well within D1 limits.
+ */
+export async function searchSolvedProblems(
+  store: CoachStore,
+  options: SearchSolvedProblemsOptions = {}
+): Promise<SolvedProblemSearchResult> {
+  const safeLimit = Math.max(1, Math.min(25, Math.floor(options.limit ?? 10)));
+  const q = options.query?.trim().toLowerCase() ?? '';
+  const rawTopic = options.topic?.trim().toLowerCase() ?? '';
+  const resolvedTopicSlug = rawTopic ? resolveTopicSlug(rawTopic) : null;
+  const topicAliases = new Set<string>();
+  if (rawTopic) {
+    topicAliases.add(rawTopic);
+    topicAliases.add(rawTopic.replace(/\s+/g, '-'));
+  }
+  if (resolvedTopicSlug) {
+    topicAliases.add(resolvedTopicSlug);
+    for (const alias of TOPIC_TAG_ALIASES[resolvedTopicSlug] ?? []) {
+      topicAliases.add(alias.toLowerCase());
+    }
+  }
+
+  const [solvedList, problems] = await Promise.all([
+    store.listSolvedRecords(),
+    store.listProblems(),
+  ]);
+  const problemMap = new Map(problems.map((p) => [p.slug, p]));
+
+  const matches: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string;
+    difficulty: 'Easy' | 'Medium' | 'Hard';
+    topics: string[];
+    pattern: string | null;
+    lastAcceptedAt: string | null;
+    url: string;
+  }> = [];
+
+  for (const rec of solvedList) {
+    if (rec.status !== 'solved') continue;
+    const prob = problemMap.get(rec.slug);
+    const title = prob?.title ?? rec.slug;
+    const difficulty = prob?.difficulty ?? 'Medium';
+    const frontendId = prob?.frontendId ?? null;
+    const tags = prob?.topicTags ?? [];
+    const curatedTopic = prob?.curatedTopic ?? null;
+    const pattern = prob?.curatedPattern ?? null;
+
+    if (options.difficulty && difficulty !== options.difficulty) {
+      continue;
+    }
+
+    if (q) {
+      const idStr = frontendId != null ? String(frontendId) : '';
+      const haystack = `${title} ${rec.slug} ${idStr}`.toLowerCase();
+      if (!haystack.includes(q)) continue;
+    }
+
+    if (rawTopic) {
+      const tagMatch = tags.some((t) => {
+        const lower = t.toLowerCase();
+        return topicAliases.has(lower) || lower.includes(rawTopic);
+      });
+      const curatedMatch =
+        (curatedTopic &&
+          (curatedTopic === resolvedTopicSlug || curatedTopic.toLowerCase().includes(rawTopic))) ||
+        (pattern && pattern.toLowerCase().includes(rawTopic));
+      if (!tagMatch && !curatedMatch) continue;
+    }
+
+    const displayTopics = Array.from(
+      new Set([
+        ...(curatedTopic ? [curatedTopic] : []),
+        ...tags,
+      ])
+    );
+
+    matches.push({
+      slug: rec.slug,
+      frontendId,
+      title,
+      difficulty,
+      topics: displayTopics,
+      pattern,
+      lastAcceptedAt: rec.lastAcceptedAt,
+      url: `https://leetcode.com/problems/${encodeURIComponent(rec.slug)}/`,
+    });
+  }
+
+  matches.sort((a, b) => {
+    const aTime = a.lastAcceptedAt ? Date.parse(a.lastAcceptedAt) : 0;
+    const bTime = b.lastAcceptedAt ? Date.parse(b.lastAcceptedAt) : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    const aId = a.frontendId ?? 99999;
+    const bId = b.frontendId ?? 99999;
+    if (aId !== bId) return aId - bId;
+    return a.title.localeCompare(b.title);
+  });
+
+  const sliced = matches.slice(0, safeLimit);
+  return {
+    totalMatches: matches.length,
+    returned: sliced.length,
+    limit: safeLimit,
+    truncated: matches.length > sliced.length,
+    problems: sliced,
+  };
 }
 
 /**

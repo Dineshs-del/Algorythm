@@ -369,7 +369,12 @@ function sourceTag(item: DailyAssignment): string {
 export function formatTodayTelegram(
   dateKey: string,
   topicName: string,
-  items: DailyAssignment[]
+  items: DailyAssignment[],
+  importState?: {
+    importCompleted: boolean;
+    importCursorSkip: number;
+    profileTotalSolved: number | null;
+  }
 ): { text: string; replyMarkup?: TelegramInlineKeyboardMarkup } {
   const active = items.filter((a) => a.status !== 'skipped');
   const solvedCount = active.filter((a) => a.status === 'solved').length;
@@ -380,6 +385,21 @@ export function formatTodayTelegram(
   ];
 
   const rows: TelegramInlineKeyboardButton[][] = [];
+
+  if (active.length === 0 && importState && !importState.importCompleted) {
+    const progressText =
+      importState.profileTotalSolved != null && importState.profileTotalSolved > 0
+        ? `Imported ${importState.importCursorSkip} of ${importState.profileTotalSolved} solved problems so far.`
+        : 'Waiting for your initial LeetCode history import.';
+    return {
+      text: [
+        `<b>Importing your LeetCode history</b> · ${escapeTelegramHtml(formatDateKeyShort(dateKey))}`,
+        '',
+        escapeTelegramHtml(progressText),
+        "Today's plan will be built automatically once the import finishes so you don't get already-solved problems.",
+      ].join('\n'),
+    };
+  }
 
   if (active.length === 0) {
     lines.push('', "Nothing left on today's list. Ask me for a hint or check-in anytime.");
@@ -693,15 +713,16 @@ export async function processTelegramUpdate(
   }
 
   if (command === '/today') {
-    const [weekPlan, today] = await Promise.all([
+    const [weekPlan, today, settings] = await Promise.all([
       ensureWeeklyPlan(deps.store, todayKey),
       ensureDailyPlan(deps.store, todayKey),
+      deps.store.getSettings(),
     ]);
-    const formatted = formatTodayTelegram(
-      todayKey,
-      weekPlan.topicName ?? 'Practice',
-      today
-    );
+    const formatted = formatTodayTelegram(todayKey, weekPlan.topicName ?? 'Practice', today, {
+      importCompleted: settings.importCompleted,
+      importCursorSkip: settings.importCursorSkip,
+      profileTotalSolved: settings.profileTotalSolved,
+    });
     await sendTelegramHtmlMessage(botToken, chatId, formatted.text, {
       replyMarkup: formatted.replyMarkup,
     });

@@ -238,7 +238,8 @@ export type ToolName =
   | 'list_learner_notes'
   | 'delete_learner_note'
   | 'log_check_in'
-  | 'use_skip_day';
+  | 'use_skip_day'
+  | 'search_solved_problems';
 
 export interface SyncResult {
   ok: boolean;
@@ -252,4 +253,7 @@ export interface SyncResult {
   cursorSkip: number;
   message: string;
   username?: string | null;
+  totalSolved?: number | null;
+  importCompleted?: boolean;
+  replacedCount?: number;
 }

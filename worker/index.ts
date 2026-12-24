@@ -936,8 +936,8 @@ export default {
     });
     const hasCheckInToday = checkIns.some((c) => c.dateKey === todayKey);
 
-    // 2. Morning reminder
-    if (needMorning) {
+    // 2. Morning reminder (only after initial full import completes)
+    if (needMorning && settings.importCompleted) {
       const key = buildReminderDedupeKey('morning', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const pending = today.filter((a) => a.status === 'pending');
@@ -951,8 +951,8 @@ export default {
       }
     }
 
-    // 3. Evening check-in (asks what was learned/built, even when all LeetCode items are solved)
-    if (needEvening) {
+    // 3. Evening check-in (only after initial full import completes)
+    if (needEvening && settings.importCompleted) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!recentKeys.includes(key)) {
         const pending = today.filter((a) => a.status === 'pending');
