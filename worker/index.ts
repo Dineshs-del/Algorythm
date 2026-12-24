@@ -42,6 +42,14 @@ import {
   isWithinReminderWindow,
   parseHHMM,
 } from '../shared/timezone.ts';
+import {
+  isAuthorizedPrivateChat,
+  processTelegramUpdate,
+  sendProactiveToTelegram,
+  validateTelegramInitData,
+  verifyWebhookSecret,
+  type TelegramUpdate,
+} from '../shared/telegram.ts';
 import type { LearnerNoteCategory, SyncResult } from '../shared/types.ts';
 import { sendWebPushViaFetch } from '../shared/webpush-crypto.ts';
 import { D1CoachStore, type D1Database } from './d1-store.ts';
@@ -62,6 +70,13 @@ export interface Env {
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_CHAT_ID?: string;
+}
+
+interface WorkerExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
 }
 
 const SESSION_COOKIE_NAME = 'lc_coach_session';
@@ -163,11 +178,15 @@ async function isAuthenticated(store: D1CoachStore, req: Request): Promise<boole
   return false;
 }
 
-async function issueSessionCookie(store: D1CoachStore): Promise<string> {
+async function issueSession(store: D1CoachStore): Promise<{ cookie: string; rawToken: string }> {
   const rawToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
   await store.createSession(await sha256Hex(rawToken), expiresAt);
-  return makeSessionCookie(rawToken);
+  return { cookie: makeSessionCookie(rawToken), rawToken };
+}
+
+async function issueSessionCookie(store: D1CoachStore): Promise<string> {
+  return (await issueSession(store)).cookie;
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -390,13 +409,20 @@ function getCapabilities(env: Env, settings: { lastSuccessfulSyncAt: string | nu
     pushConfigured: Boolean(env.VAPID_PUBLIC_KEY?.trim() && env.VAPID_PRIVATE_KEY?.trim()),
     vapidPublicKey: env.VAPID_PUBLIC_KEY?.trim() || null,
     mcpConfigured: Boolean(env.MCP_TOKEN?.trim()),
+    telegramConfigured: Boolean(
+      env.TELEGRAM_BOT_TOKEN?.trim() && env.TELEGRAM_CHAT_ID?.trim()
+    ),
     pushDeviceCount,
     lastSuccessfulSyncLabel: formatIstTimestamp(settings.lastSuccessfulSyncAt),
   };
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: WorkerExecutionContext
+  ): Promise<Response> {
     const url = new URL(request.url);
     const store = new D1CoachStore(env.DB);
 
@@ -404,6 +430,58 @@ export default {
     if (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
       await store.ensureSeeded();
       return handleMcpRequest(request, url, store, env);
+    }
+
+    // 1b. Private Telegram Bot webhook — verify secret & chat ID BEFORE any DB access
+    if (url.pathname === '/api/telegram/webhook' && request.method === 'POST') {
+      if (!env.TELEGRAM_WEBHOOK_SECRET?.trim()) {
+        return jsonResponse({ error: 'Telegram webhook is not configured.' }, 503);
+      }
+      const presentedSecret = request.headers.get('x-telegram-bot-api-secret-token');
+      if (!verifyWebhookSecret(presentedSecret, env.TELEGRAM_WEBHOOK_SECRET)) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+
+      let update: TelegramUpdate;
+      try {
+        update = (await request.json()) as TelegramUpdate;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload.' }, 400);
+      }
+
+      // Silently ignore any other user/chat with zero replies and zero DB writes
+      if (!isAuthorizedPrivateChat(update, env.TELEGRAM_CHAT_ID)) {
+        return jsonResponse({ ok: true });
+      }
+
+      await store.ensureSeeded();
+      const claimed = await store.tryClaimTelegramUpdate(update.update_id);
+      if (!claimed) {
+        return jsonResponse({ ok: true, duplicate: true });
+      }
+
+      const provider = resolveAiProvider(env);
+      const task = processTelegramUpdate(update, {
+        store,
+        config: {
+          botToken: env.TELEGRAM_BOT_TOKEN,
+          webhookSecret: env.TELEGRAM_WEBHOOK_SECRET,
+          chatId: env.TELEGRAM_CHAT_ID,
+        },
+        runSync: () => runSync(store, env, 'manual'),
+        createAiStream: provider.configured
+          ? (params) => createProviderStream(provider, params)
+          : null,
+      }).catch(() => {
+        // Never leak internal errors or tokens to Telegram webhook responses
+      });
+
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(task);
+      } else {
+        await task;
+      }
+      return jsonResponse({ ok: true });
     }
 
     // 2. Step 1 LeetCode egress connectivity probe
@@ -473,10 +551,34 @@ export default {
       return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
     }
 
+    if (url.pathname === '/api/auth/telegram' && request.method === 'POST') {
+      let body: { initData?: string };
+      try {
+        body = (await request.json()) as { initData?: string };
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload.' }, 400);
+      }
+      const check = await validateTelegramInitData(
+        String(body?.initData ?? ''),
+        env.TELEGRAM_BOT_TOKEN,
+        env.TELEGRAM_CHAT_ID
+      );
+      if (!check.ok) {
+        return jsonResponse({ error: check.reason }, 401);
+      }
+      const { cookie, rawToken } = await issueSession(store);
+      return jsonResponse({ ok: true, sessionToken: rawToken }, 200, { 'Set-Cookie': cookie });
+    }
+
     if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
       const cookies = parseCookies(request.headers.get('cookie'));
       const rawToken = cookies[SESSION_COOKIE_NAME];
       if (rawToken) await store.deleteSession(await sha256Hex(rawToken));
+      const authHeader = request.headers.get('authorization');
+      if (authHeader?.startsWith('Bearer ')) {
+        const bearer = authHeader.slice(7).trim();
+        if (bearer) await store.deleteSession(await sha256Hex(bearer));
+      }
       return jsonResponse({ ok: true }, 200, { 'Set-Cookie': makeSessionCookie('', true) });
     }
 
@@ -745,14 +847,23 @@ export default {
       kind: string,
       msg: ProactiveMessage
     ) => {
-      const res = await sendWebPushViaFetch(store, getPushEnv(env), {
-        title: msg.title,
-        body: msg.body,
-        url: msg.url,
-        tag: dedupeKey,
-      });
+      const [res, tgSent] = await Promise.all([
+        sendWebPushViaFetch(store, getPushEnv(env), {
+          title: msg.title,
+          body: msg.body,
+          url: msg.url,
+          tag: dedupeKey,
+        }),
+        sendProactiveToTelegram(
+          {
+            botToken: env.TELEGRAM_BOT_TOKEN,
+            chatId: env.TELEGRAM_CHAT_ID,
+          },
+          msg.chatText
+        ),
+      ]);
       await store.appendChatMessage(makeProactiveChatMessage(msg.chatText, msg.mood, nowIso));
-      await store.recordNotificationSent(dedupeKey, kind, res.sent);
+      await store.recordNotificationSent(dedupeKey, kind, res.sent + tgSent);
       recentKeys.push(dedupeKey);
     };
 

@@ -100,22 +100,27 @@ export interface SafeInsets {
  */
 export function computeSafeInsets(
   viewportWidth: number,
-  screen: 'today' | 'chat' | 'progress' | 'settings'
+  screen: 'today' | 'chat' | 'progress' | 'settings',
+  extra?: Partial<SafeInsets>
 ): SafeInsets {
+  const eTop = extra?.top ?? 0;
+  const eRight = extra?.right ?? 0;
+  const eBottom = extra?.bottom ?? 0;
+  const eLeft = extra?.left ?? 0;
   const isDesktop = viewportWidth >= 1024;
   if (isDesktop) {
     return {
-      top: 16,
-      right: 16,
-      bottom: screen === 'chat' ? 112 : 18,
-      left: 248 + 16,
+      top: 16 + eTop,
+      right: 16 + eRight,
+      bottom: (screen === 'chat' ? 112 : 18) + eBottom,
+      left: 248 + 16 + eLeft,
     };
   }
   return {
-    top: 54 + 10,
-    right: 10,
-    bottom: screen === 'chat' ? 152 : 62 + 12,
-    left: 10,
+    top: 54 + 10 + eTop,
+    right: 10 + eRight,
+    bottom: (screen === 'chat' ? 152 : 62 + 12) + eBottom,
+    left: 10 + eLeft,
   };
 }
 

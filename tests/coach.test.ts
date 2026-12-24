@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -41,6 +42,17 @@ import {
   skipTodayProblems,
   swapAssignedProblem,
 } from '../shared/planner.ts';
+import {
+  TELEGRAM_MAX_MESSAGE_LENGTH,
+  formatProgressTelegram,
+  formatTodayTelegram,
+  isAuthorizedPrivateChat,
+  markdownToTelegramHtml,
+  processTelegramUpdate,
+  splitTelegramMessage,
+  validateTelegramInitData,
+  verifyWebhookSecret,
+} from '../shared/telegram.ts';
 import {
   AUTO_SYNC_COOLDOWN_MS,
   BUNNY_FRAME_FOV_DEG,
@@ -480,6 +492,8 @@ function createCountingD1(): CountingD1 {
   sqlite.exec(schema2);
   const schema3 = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0003_tutor_notes_checkins.sql'), 'utf-8');
   sqlite.exec(schema3);
+  const schema4 = fs.readFileSync(path.resolve(process.cwd(), 'migrations', '0004_telegram_updates.sql'), 'utf-8');
+  sqlite.exec(schema4);
   let queryCount = 0;
 
   const makeStmt = (sql: string, params: SQLInputValue[] = []) => {
@@ -1719,4 +1733,414 @@ test('Bunny bounding-box framing fits ears and hop across aspect ratios, auto-sy
   assert.equal(snappedLeft.side, 'left');
   assert.ok(snappedLeft.x >= 248, 'desktop left snap must clear sidebar');
 });
+
+function buildSignedTelegramInitData(params: {
+  botToken: string;
+  user: { id: number; first_name?: string; username?: string };
+  authDate: number;
+  chatType?: string;
+}): string {
+  const kv: Array<[string, string]> = [
+    ['auth_date', String(params.authDate)],
+    ['user', JSON.stringify(params.user)],
+  ];
+  if (params.chatType) {
+    kv.push(['chat_type', params.chatType]);
+  }
+  kv.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const dataCheckString = kv.map(([k, v]) => `${k}=${v}`).join('\n');
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(params.botToken).digest();
+  const hash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+  const sp = new URLSearchParams();
+  for (const [k, v] of kv) sp.set(k, v);
+  sp.set('hash', hash);
+  return sp.toString();
+}
+
+test('Telegram webhook secret, private chat guard, initData HMAC validation, dedupe, formatting, and splitting', async () => {
+  const botToken = '123456:TEST_BOT_TOKEN_FOR_UNIT_TESTS';
+  const webhookSecret = 'super-random-webhook-secret-value';
+  const ownerId = '987654321';
+
+  // 1. Secret check
+  assert.equal(verifyWebhookSecret(webhookSecret, webhookSecret), true);
+  assert.equal(verifyWebhookSecret('wrong-secret', webhookSecret), false);
+  assert.equal(verifyWebhookSecret(null, webhookSecret), false);
+  assert.equal(verifyWebhookSecret('', webhookSecret), false);
+  assert.equal(verifyWebhookSecret(webhookSecret, ''), false);
+
+  // 2. Private chat ID guard (fails closed)
+  assert.equal(
+    isAuthorizedPrivateChat(
+      {
+        update_id: 1,
+        message: {
+          message_id: 10,
+          chat: { id: Number(ownerId), type: 'private' },
+          from: { id: Number(ownerId) },
+          text: '/today',
+        },
+      },
+      ownerId
+    ),
+    true
+  );
+  assert.equal(
+    isAuthorizedPrivateChat(
+      {
+        update_id: 2,
+        message: {
+          message_id: 11,
+          chat: { id: 111111, type: 'private' },
+          from: { id: 111111 },
+          text: '/today',
+        },
+      },
+      ownerId
+    ),
+    false
+  );
+  assert.equal(
+    isAuthorizedPrivateChat(
+      {
+        update_id: 3,
+        message: {
+          message_id: 12,
+          chat: { id: Number(ownerId), type: 'group' },
+          from: { id: Number(ownerId) },
+          text: '/today',
+        },
+      },
+      ownerId
+    ),
+    false
+  );
+  assert.equal(
+    isAuthorizedPrivateChat(
+      {
+        update_id: 4,
+        message: {
+          message_id: 13,
+          chat: { id: Number(ownerId), type: 'private' },
+          from: { id: 222222 },
+          text: '/today',
+        },
+      },
+      ownerId
+    ),
+    false
+  );
+  assert.equal(
+    isAuthorizedPrivateChat(
+      {
+        update_id: 5,
+        message: {
+          message_id: 14,
+          chat: { id: Number(ownerId), type: 'private' },
+          from: { id: Number(ownerId) },
+          text: '/today',
+        },
+      },
+      ''
+    ),
+    false
+  );
+
+  // 3. initData validation: valid, forged, expired, future, wrong user, group chat, duplicate param
+  const nowSec = 1_800_000_000;
+  const validInit = buildSignedTelegramInitData({
+    botToken,
+    user: { id: Number(ownerId), first_name: 'Owner' },
+    authDate: nowSec - 120,
+    chatType: 'sender',
+  });
+  const okRes = await validateTelegramInitData(validInit, botToken, ownerId, { nowUnixSec: nowSec });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) assert.equal(okRes.userId, ownerId);
+
+  const forgedInit = validInit.replace('Owner', 'Hacker');
+  assert.equal(
+    (await validateTelegramInitData(forgedInit, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  const expiredInit = buildSignedTelegramInitData({
+    botToken,
+    user: { id: Number(ownerId) },
+    authDate: nowSec - 4000,
+  });
+  assert.equal(
+    (await validateTelegramInitData(expiredInit, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  const futureInit = buildSignedTelegramInitData({
+    botToken,
+    user: { id: Number(ownerId) },
+    authDate: nowSec + 600,
+  });
+  assert.equal(
+    (await validateTelegramInitData(futureInit, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  const wrongUserInit = buildSignedTelegramInitData({
+    botToken,
+    user: { id: 555555 },
+    authDate: nowSec - 10,
+  });
+  assert.equal(
+    (await validateTelegramInitData(wrongUserInit, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  const groupInit = buildSignedTelegramInitData({
+    botToken,
+    user: { id: Number(ownerId) },
+    authDate: nowSec - 10,
+    chatType: 'group',
+  });
+  assert.equal(
+    (await validateTelegramInitData(groupInit, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  assert.equal(
+    (await validateTelegramInitData(`${validInit}&auth_date=${nowSec}`, botToken, ownerId, { nowUnixSec: nowSec })).ok,
+    false
+  );
+
+  // 4. Duplicate update_id claim in SQLite store
+  const store = await makeTestStore();
+  assert.equal(await store.tryClaimTelegramUpdate(9001), true);
+  assert.equal(await store.tryClaimTelegramUpdate(9001), false);
+  assert.equal(await store.tryClaimTelegramUpdate(9002), true);
+
+  // 5. Message splitting (<= 4096) and safe HTML rendering
+  assert.deepEqual(splitTelegramMessage('Short reply'), ['Short reply']);
+  const longText = Array.from({ length: 120 }, (_, i) => `Paragraph ${i + 1}: practice sliding window carefully.`).join('\n\n');
+  const chunks = splitTelegramMessage(longText, TELEGRAM_MAX_MESSAGE_LENGTH);
+  assert.ok(chunks.length >= 2);
+  for (const ch of chunks) {
+    assert.ok(ch.length > 0 && ch.length <= TELEGRAM_MAX_MESSAGE_LENGTH);
+  }
+  const safeHtml = markdownToTelegramHtml('Use **HashMap** & `<script>alert(1)</script>`\n- Step 1');
+  assert.match(safeHtml, /<b>HashMap<\/b>/);
+  assert.match(safeHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(safeHtml, /<script>/i);
+  assert.match(safeHtml, /• Step 1/);
+
+  // 6. /today & /progress formatting with NO AI model + inline buttons <= 64 bytes
+  const todayKey = getIstDateKey();
+  const weekPlan = await ensureWeeklyPlan(store, todayKey);
+  const today = await ensureDailyPlan(store, todayKey);
+  assert.ok(today.length > 0);
+  const todayMsg = formatTodayTelegram(todayKey, weekPlan.topicName ?? 'Practice', today);
+  assert.match(todayMsg.text, /leetcode\.com\/problems\//);
+  assert.ok(todayMsg.replyMarkup && todayMsg.replyMarkup.inline_keyboard.length > 0);
+  const flatButtons = todayMsg.replyMarkup!.inline_keyboard.flat();
+  assert.ok(flatButtons.some((b) => b.url?.includes('leetcode.com/problems/')));
+  for (const label of ['Too hard', 'Swap', 'Skip']) {
+    const btn = flatButtons.find((b) => b.text === label);
+    assert.ok(btn?.callback_data, `Missing button ${label}`);
+    assert.ok(btn!.callback_data!.length <= 64, `callback_data too long for ${label}`);
+  }
+  const progMsg = formatProgressTelegram(await computeProgress(store, todayKey), todayKey);
+  assert.match(progMsg, /Progress/);
+  assert.match(progMsg, /Total solved/);
+
+  // 7. No-AI /today command & callback action via processTelegramUpdate
+  const realFetch = globalThis.fetch;
+  const sentCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    sentCalls.push({
+      url: String(url),
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await processTelegramUpdate(
+      {
+        update_id: 9100,
+        message: {
+          message_id: 1,
+          chat: { id: Number(ownerId), type: 'private' },
+          from: { id: Number(ownerId) },
+          text: '/today',
+        },
+      },
+      {
+        store,
+        config: { botToken, webhookSecret, chatId: ownerId },
+        runSync: async () => ({
+          ok: true,
+          status: 'ok',
+          mode: 'manual',
+          fetchedCount: 0,
+          solvedCount: 0,
+          newlyMarkedSolved: [],
+          failedAttemptSlugs: [],
+          hasMore: false,
+          cursorSkip: 0,
+          message: 'ok',
+        }),
+        createAiStream: null,
+      }
+    );
+    assert.equal(sentCalls.length, 1);
+    assert.ok(sentCalls[0].url.endsWith('/sendMessage'));
+    assert.equal(sentCalls[0].body.chat_id, ownerId);
+    assert.equal(sentCalls[0].body.parse_mode, 'HTML');
+    assert.ok(sentCalls[0].body.reply_markup);
+
+    // 8. Worker fetch integration: unauthorized hits do ZERO DB queries and ZERO outbound calls
+    const db = createCountingD1();
+    const { default: worker } = await import('../worker/index.ts');
+    const env = {
+      DB: db,
+      ASSETS: { fetch: async () => new Response('ok') },
+      TELEGRAM_BOT_TOKEN: botToken,
+      TELEGRAM_WEBHOOK_SECRET: webhookSecret,
+      TELEGRAM_CHAT_ID: ownerId,
+    };
+
+    sentCalls.length = 0;
+    db.resetQueryCount();
+    const badSecretRes = await worker.fetch(
+      new Request('https://example.test/api/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'nope',
+        },
+        body: JSON.stringify({ update_id: 1 }),
+      }),
+      env
+    );
+    assert.equal(badSecretRes.status, 401);
+    assert.equal(db.getQueryCount(), 0);
+    assert.equal(sentCalls.length, 0);
+
+    const wrongChatRes = await worker.fetch(
+      new Request('https://example.test/api/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+        },
+        body: JSON.stringify({
+          update_id: 2,
+          message: {
+            message_id: 99,
+            chat: { id: 999, type: 'private' },
+            from: { id: 999 },
+            text: '/today',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(wrongChatRes.status, 200);
+    assert.equal(db.getQueryCount(), 0);
+    assert.equal(sentCalls.length, 0);
+
+    // Authorized /today + duplicate update_id ignored
+    const authRes1 = await worker.fetch(
+      new Request('https://example.test/api/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+        },
+        body: JSON.stringify({
+          update_id: 50001,
+          message: {
+            message_id: 100,
+            chat: { id: Number(ownerId), type: 'private' },
+            from: { id: Number(ownerId) },
+            text: '/today',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(authRes1.status, 200);
+    assert.equal(sentCalls.length, 1);
+
+    const authResDup = await worker.fetch(
+      new Request('https://example.test/api/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+        },
+        body: JSON.stringify({
+          update_id: 50001,
+          message: {
+            message_id: 100,
+            chat: { id: Number(ownerId), type: 'private' },
+            from: { id: Number(ownerId) },
+            text: '/today',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(authResDup.status, 200);
+    const dupJson = (await authResDup.json()) as { duplicate?: boolean };
+    assert.equal(dupJson.duplicate, true);
+    assert.equal(sentCalls.length, 1);
+
+    // Telegram Mini App auth endpoint issues sessionToken + cookie only for valid signed initData
+    const freshNow = Math.floor(Date.now() / 1000);
+    const liveValidInit = buildSignedTelegramInitData({
+      botToken,
+      user: { id: Number(ownerId), first_name: 'Owner' },
+      authDate: freshNow - 5,
+      chatType: 'sender',
+    });
+    const badMiniAuth = await worker.fetch(
+      new Request('https://example.test/api/auth/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'LeetCodeCoach' },
+        body: JSON.stringify({ initData: `${liveValidInit}x` }),
+      }),
+      env
+    );
+    assert.equal(badMiniAuth.status, 401);
+
+    const goodMiniAuth = await worker.fetch(
+      new Request('https://example.test/api/auth/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'LeetCodeCoach' },
+        body: JSON.stringify({ initData: liveValidInit }),
+      }),
+      env
+    );
+    assert.equal(goodMiniAuth.status, 200);
+    const goodMiniBody = (await goodMiniAuth.json()) as { ok?: boolean; sessionToken?: string };
+    assert.equal(goodMiniBody.ok, true);
+    assert.ok(goodMiniBody.sessionToken && goodMiniBody.sessionToken.length >= 32);
+    assert.ok(goodMiniAuth.headers.get('set-cookie')?.includes('lc_coach_session='));
+
+    // Bearer token authenticates protected routes even without cookies (Telegram WebView)
+    const statusWithBearer = await worker.fetch(
+      new Request('https://example.test/api/auth/status', {
+        headers: { Authorization: `Bearer ${goodMiniBody.sessionToken}` },
+      }),
+      env
+    );
+    const statusJson = (await statusWithBearer.json()) as { authenticated?: boolean };
+    assert.equal(statusJson.authenticated, true);
+
+    db.close();
+  } finally {
+    globalThis.fetch = realFetch;
+    store.close();
+  }
+});
+
 

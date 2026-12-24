@@ -9,6 +9,7 @@ import {
   type BunnyMode,
   type SimpleRect,
 } from '../lib/bunny-layout.ts';
+import { getEffectiveViewportHeight, readTelegramSafeInsets } from '../lib/telegram-miniapp.ts';
 import { AlgorythmBunnySlot } from './AlgorythmBunnySlot.tsx';
 
 export type AppScreen = 'today' | 'chat' | 'progress' | 'settings';
@@ -157,7 +158,7 @@ export function FloatingBunny({
   const computeCompactTarget = useCallback(
     (vw: number, vh: number) => {
       const size = getCompactSize(vw);
-      const insets = computeSafeInsets(vw, screen);
+      const insets = computeSafeInsets(vw, screen, readTelegramSafeInsets());
       const pref = cornerPrefRef.current;
       const minY = insets.top;
       const maxY = Math.max(minY, vh - insets.bottom - size);
@@ -211,7 +212,8 @@ export function FloatingBunny({
     if (dragRef.current.active) return;
 
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vh = getEffectiveViewportHeight();
+    const tgInsets = readTelegramSafeInsets();
     let nextMode: BunnyMode = 'compact';
     let target: { x: number; y: number; w: number; h: number; side?: 'left' | 'right' };
     let visible = true;
@@ -234,7 +236,7 @@ export function FloatingBunny({
       const anchor = todayAnchorRef.current;
       if (anchor) {
         const r = anchor.getBoundingClientRect();
-        const topBarCutoff = vw >= 1024 ? 0 : 54;
+        const topBarCutoff = vw >= 1024 ? tgInsets.top : 54 + tgInsets.top;
         if (r.width > 0 && r.height > 0 && r.bottom > topBarCutoff + 68 && r.top < vh) {
           nextMode = 'large';
           target = { x: r.left, y: r.top, w: r.width, h: r.height };
@@ -285,6 +287,7 @@ export function FloatingBunny({
 
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
+    window.addEventListener('tg-layout-changed', schedule);
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
     if (ro) {
@@ -297,6 +300,7 @@ export function FloatingBunny({
       window.clearTimeout(settleId);
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
+      window.removeEventListener('tg-layout-changed', schedule);
       ro?.disconnect();
     };
   }, [screen, syncLayout, todayAnchorRef, chatAnchorRef]);
@@ -333,9 +337,9 @@ export function FloatingBunny({
     if (!d.moved) return;
 
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vh = getEffectiveViewportHeight();
     const size = getCompactSize(vw);
-    const insets = computeSafeInsets(vw, screen);
+    const insets = computeSafeInsets(vw, screen, readTelegramSafeInsets());
     const clamped = clampBunnyPosition({
       x: d.originX + dx,
       y: d.originY + dy,
@@ -362,9 +366,9 @@ export function FloatingBunny({
 
     if (wasCompact && wasMoved) {
       const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const vh = getEffectiveViewportHeight();
       const size = getCompactSize(vw);
-      const insets = computeSafeInsets(vw, screen);
+      const insets = computeSafeInsets(vw, screen, readTelegramSafeInsets());
       const snapped = snapBunnyToNearestEdge({
         x: d.curX,
         size,

@@ -18,11 +18,12 @@ import { ProgressView } from './components/ProgressView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { TodayView } from './components/TodayView.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
-import { api, type AppSummaryResponse, type AuthStatus } from './lib/api.ts';
+import { api, setSessionToken, type AppSummaryResponse, type AuthStatus } from './lib/api.ts';
 import {
   AUTO_SYNC_STORAGE_KEY,
   shouldAutoSync,
 } from './lib/bunny-layout.ts';
+import { getTelegramInitData, initTelegramMiniApp } from './lib/telegram-miniapp.ts';
 
 function readInitialScreen(): AppScreen {
   const param = new URLSearchParams(window.location.search).get('screen');
@@ -150,6 +151,11 @@ function CoachApp() {
   const lastSyncAttemptMsRef = useRef<number>(readStoredLastSyncMs());
   const syncingRef = useRef(false);
   const solveBoostTimerRef = useRef<number>(0);
+  const tgAutoLoginAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    return initTelegramMiniApp();
+  }, []);
 
   const triggerSolveBoost = useCallback(() => {
     setRecentSolveBoost(true);
@@ -215,6 +221,29 @@ function CoachApp() {
   const checkAuth = useCallback(async () => {
     try {
       const status = await api.authStatus();
+      if (!status.authenticated && !tgAutoLoginAttemptedRef.current) {
+        const initData = getTelegramInitData();
+        if (initData) {
+          tgAutoLoginAttemptedRef.current = true;
+          try {
+            const tgRes = await api.loginWithTelegram(initData);
+            if (tgRes.ok) {
+              if (tgRes.sessionToken) {
+                setSessionToken(tgRes.sessionToken);
+              }
+              setAuth({ ...status, authenticated: true });
+              await loadSummary();
+              return;
+            }
+          } catch (err) {
+            setError(
+              err instanceof Error
+                ? err.message
+                : 'Could not verify your Telegram session. Sign in with your passphrase instead.'
+            );
+          }
+        }
+      }
       setAuth(status);
       if (status.authenticated) {
         await loadSummary();
@@ -301,6 +330,7 @@ function CoachApp() {
   ]);
 
   const handleLogout = async () => {
+    tgAutoLoginAttemptedRef.current = true;
     await api.logout();
     setSummary(null);
     await checkAuth();
@@ -338,7 +368,7 @@ function CoachApp() {
   }
 
   return (
-    <div className="flex min-h-screen bg-[#FBE9DA] text-[#3B2112]">
+    <div className="flex min-h-[var(--tg-viewport-height,100dvh)] bg-[#FBE9DA] text-[#3B2112]">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-[248px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[#EBD1B8] lg:bg-[#FFF9F4]">
         <div className="px-6 py-6">
@@ -398,7 +428,7 @@ function CoachApp() {
       {/* Main shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Compact mobile top bar */}
-        <header className="sticky top-0 z-30 flex h-[54px] items-center justify-between border-b border-[#EBD1B8] bg-[#FFF9F4] px-4 lg:hidden">
+        <header className="sticky top-0 z-30 flex h-[calc(54px+var(--tg-safe-top,0px))] items-center justify-between border-b border-[#EBD1B8] bg-[#FFF9F4] px-4 pt-[var(--tg-safe-top,0px)] lg:hidden">
           <span className="inline-flex items-center gap-2 font-display text-base font-bold tracking-tight text-[#3B2112] whitespace-nowrap">
             <BunnyStaticMark className="h-7 w-7 shrink-0 rounded-lg" />
             Algorythm
@@ -423,7 +453,7 @@ function CoachApp() {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-3 pb-32 sm:px-6 sm:py-5 lg:px-10 lg:py-8 lg:pb-10">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-3 pb-[calc(8rem+max(env(safe-area-inset-bottom,0px),var(--tg-safe-bottom,0px)))] sm:px-6 sm:py-5 lg:px-10 lg:py-8 lg:pb-10">
           {error && (
             <div
               role="alert"
@@ -493,7 +523,7 @@ function CoachApp() {
         {/* Mobile bottom tab bar */}
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-40 grid h-[62px] grid-cols-4 border-t border-[#EBD1B8] bg-[#FFF9F4] pb-safe lg:hidden"
+          className="fixed bottom-0 left-0 right-0 z-40 grid h-[calc(62px+max(env(safe-area-inset-bottom,0px),var(--tg-safe-bottom,0px)))] grid-cols-4 border-t border-[#EBD1B8] bg-[#FFF9F4] pb-tg-safe lg:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;

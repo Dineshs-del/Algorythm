@@ -12,6 +12,7 @@ import {
 import { formatDateKeyShort } from '../../shared/timezone.ts';
 import type { AvatarMood, DailyAssignment } from '../../shared/types.ts';
 import { api, type AppSummaryResponse } from '../lib/api.ts';
+import { openExternalInTelegram } from '../lib/telegram-miniapp.ts';
 
 interface TodayViewProps {
   data: AppSummaryResponse;
@@ -279,6 +280,11 @@ export function TodayView({
                     href={leetcodeUrl}
                     target="_blank"
                     rel="noreferrer"
+                    onClick={(e) => {
+                      if (openExternalInTelegram(leetcodeUrl)) {
+                        e.preventDefault();
+                      }
+                    }}
                     className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#A63D0A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#BF490E] whitespace-nowrap shrink-0 sm:min-h-[44px]"
                   >
                     Open on LeetCode

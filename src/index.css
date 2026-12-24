@@ -16,6 +16,11 @@
   --accent-orange: #bf490e;
   --accent-orange-hover: #a63d0a;
   --shadow-soft: 0 10px 30px -14px rgba(122, 62, 24, 0.16);
+  --tg-safe-top: 0px;
+  --tg-safe-right: 0px;
+  --tg-safe-bottom: 0px;
+  --tg-safe-left: 0px;
+  --tg-viewport-height: 100dvh;
 }
 
 @layer base {
@@ -46,6 +51,10 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-tg-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-bottom, 0px));
 }
 
 @media (prefers-reduced-motion: reduce) {

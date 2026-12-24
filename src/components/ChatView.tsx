@@ -141,7 +141,7 @@ export function ChatView({
           : 'Ready for your questions and updates';
 
   return (
-    <div className="flex h-[calc(100dvh-140px)] flex-col lg:h-[calc(100dvh-96px)]">
+    <div className="flex h-[calc(var(--tg-viewport-height,100dvh)-142px-var(--tg-safe-top,0px)-max(env(safe-area-inset-bottom,0px),var(--tg-safe-bottom,0px)))] flex-col lg:h-[calc(var(--tg-viewport-height,100dvh)-96px)]">
       {/* Header: shared live 3D bunny docks in this anchor slot; model and tool names hidden */}
       <div className="flex items-center justify-between gap-3 border-b border-[#EBD1B8] pb-3">
         <div className="flex min-w-0 items-center gap-3">

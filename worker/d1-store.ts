@@ -774,4 +774,12 @@ export class D1CoachStore implements CoachStore {
       .bind(entry.dateKey, entry.kind, entry.summary, entry.createdAt, entry.updatedAt)
       .run();
   }
+
+  async tryClaimTelegramUpdate(updateId: number, nowIso: string = new Date().toISOString()): Promise<boolean> {
+    const res = await this.db
+      .prepare('INSERT OR IGNORE INTO telegram_processed_updates (update_id, processed_at) VALUES (?, ?)')
+      .bind(updateId, nowIso)
+      .run();
+    return Number(res.meta?.changes ?? 0) > 0;
+  }
 }

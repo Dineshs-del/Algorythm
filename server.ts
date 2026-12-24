@@ -5,6 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { z } from 'zod';
 import { containsLikelySecret } from './shared/algorythm.ts';
+import { createProviderStream } from './shared/llm-provider.ts';
 import {
   computeProgress,
   ensureDailyPlan,
@@ -15,6 +16,13 @@ import {
   swapAssignedProblem,
 } from './shared/planner.ts';
 import { resolveTopicSlug } from './shared/seed.ts';
+import {
+  isAuthorizedPrivateChat,
+  processTelegramUpdate,
+  validateTelegramInitData,
+  verifyWebhookSecret,
+  type TelegramUpdate,
+} from './shared/telegram.ts';
 import { formatIstTimestamp, getIstDateKey, parseHHMM } from './shared/timezone.ts';
 import { getActiveAiProvider, getConfiguredModel, isGeminiConfigured, streamCoachReply } from './server/agent.ts';
 import {
@@ -57,6 +65,46 @@ async function bootstrap() {
   const mcpHandler = createMcpHandler(store, runManualSync);
   app.all('/mcp', mcpHandler);
   app.all('/mcp/:secret', mcpHandler);
+
+  // --- Private Telegram Bot webhook ---
+  app.post('/api/telegram/webhook', async (req, res) => {
+    const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+    if (!webhookSecret?.trim()) {
+      res.status(503).json({ error: 'Telegram webhook is not configured.' });
+      return;
+    }
+    if (!verifyWebhookSecret(req.header('x-telegram-bot-api-secret-token'), webhookSecret)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const update = req.body as TelegramUpdate;
+    if (!isAuthorizedPrivateChat(update, process.env.TELEGRAM_CHAT_ID)) {
+      res.json({ ok: true });
+      return;
+    }
+
+    const claimed = await store.tryClaimTelegramUpdate(update.update_id);
+    if (!claimed) {
+      res.json({ ok: true, duplicate: true });
+      return;
+    }
+
+    res.json({ ok: true });
+    const provider = getActiveAiProvider();
+    void processTelegramUpdate(update, {
+      store,
+      config: {
+        botToken: process.env.TELEGRAM_BOT_TOKEN,
+        webhookSecret,
+        chatId: process.env.TELEGRAM_CHAT_ID,
+      },
+      runSync: runManualSync,
+      createAiStream: provider.configured
+        ? (params) => createProviderStream(provider, params)
+        : null,
+    }).catch(() => {});
+  });
 
   // --- Auth endpoints (unauthenticated) ---
   app.get('/api/auth/status', async (req, res) => {
@@ -110,6 +158,30 @@ async function bootstrap() {
     res.json({ ok: true });
   });
 
+  app.post('/api/auth/telegram', async (req, res) => {
+    if (!isSameOriginOrCustomHeader(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const schema = z.object({ initData: z.string().min(1).max(8192) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Missing Telegram launch data.' });
+      return;
+    }
+    const check = await validateTelegramInitData(
+      parsed.data.initData,
+      process.env.TELEGRAM_BOT_TOKEN,
+      process.env.TELEGRAM_CHAT_ID
+    );
+    if (!check.ok) {
+      res.status(401).json({ error: check.reason });
+      return;
+    }
+    const sessionToken = await issueSession(store, res);
+    res.json({ ok: true, sessionToken });
+  });
+
   app.post('/api/auth/logout', async (req, res) => {
     await revokeSession(store, req, res);
     res.json({ ok: true });
@@ -146,6 +218,9 @@ async function bootstrap() {
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
         mcpConfigured: Boolean(process.env.MCP_TOKEN?.trim()),
+        telegramConfigured: Boolean(
+          process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_CHAT_ID?.trim()
+        ),
         pushDeviceCount: subs.length,
         lastSuccessfulSyncLabel: formatIstTimestamp(settings.lastSuccessfulSyncAt),
       },
@@ -239,6 +314,9 @@ async function bootstrap() {
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
         mcpConfigured: Boolean(process.env.MCP_TOKEN?.trim()),
+        telegramConfigured: Boolean(
+          process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_CHAT_ID?.trim()
+        ),
         pushDeviceCount: subs.length,
         lastSuccessfulSyncLabel: formatIstTimestamp(settings.lastSuccessfulSyncAt),
       },

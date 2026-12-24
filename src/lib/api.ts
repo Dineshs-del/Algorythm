@@ -18,6 +18,7 @@ export interface AppCapabilities {
   pushConfigured: boolean;
   vapidPublicKey: string | null;
   mcpConfigured: boolean;
+  telegramConfigured?: boolean;
   pushDeviceCount: number;
   lastSuccessfulSyncLabel: string;
 }
@@ -44,14 +45,27 @@ const DEFAULT_HEADERS: Record<string, string> = {
   'X-Requested-With': 'LeetCodeCoach',
 };
 
+// Kept strictly in JS memory (never localStorage/sessionStorage) so Telegram WebView works even if cookies are restricted.
+let inMemorySessionToken: string | null = null;
+
+export function setSessionToken(token: string | null): void {
+  inMemorySessionToken = token && token.trim() ? token.trim() : null;
+}
+
+function buildHeaders(extra?: HeadersInit): HeadersInit {
+  const base: Record<string, string> = { ...DEFAULT_HEADERS };
+  if (inMemorySessionToken) {
+    base.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
+  if (!extra) return base;
+  return { ...base, ...(extra as Record<string, string>) };
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
     ...init,
-    headers: {
-      ...DEFAULT_HEADERS,
-      ...(init?.headers ?? {}),
-    },
+    headers: buildHeaders(init?.headers),
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
@@ -80,7 +94,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ passphrase }),
     }),
-  logout: () => apiJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  loginWithTelegram: (initData: string) =>
+    apiJson<{ ok: boolean; sessionToken?: string }>('/api/auth/telegram', {
+      method: 'POST',
+      body: JSON.stringify({ initData }),
+    }),
+  logout: async () => {
+    try {
+      return await apiJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setSessionToken(null);
+    }
+  },
 
   summary: () => apiJson<AppSummaryResponse>('/api/state/summary'),
 
@@ -176,7 +201,7 @@ export async function streamChatMessage(
   const res = await fetch('/api/chat', {
     method: 'POST',
     credentials: 'include',
-    headers: DEFAULT_HEADERS,
+    headers: buildHeaders(),
     body: JSON.stringify({ message }),
     signal,
   });

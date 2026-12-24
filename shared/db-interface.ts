@@ -98,4 +98,7 @@ export interface CoachStore {
   getDailyCheckIn(dateKey: string): Promise<DailyCheckIn | null>;
   listDailyCheckIns(startDate: string, endDate: string): Promise<DailyCheckIn[]>;
   upsertDailyCheckIn(entry: DailyCheckIn): Promise<void>;
+
+  // Telegram webhook deduplication (atomic claim; returns false if already processed)
+  tryClaimTelegramUpdate(updateId: number, nowIso?: string): Promise<boolean>;
 }

@@ -145,6 +145,10 @@ export class SqliteCoachStore implements CoachStore {
     if (fs.existsSync(migration3Path)) {
       this.db.exec(fs.readFileSync(migration3Path, 'utf-8'));
     }
+    const migration4Path = path.resolve(process.cwd(), 'migrations', '0004_telegram_updates.sql');
+    if (fs.existsSync(migration4Path)) {
+      this.db.exec(fs.readFileSync(migration4Path, 'utf-8'));
+    }
   }
 
   private runInTransaction(fn: () => void): void {
@@ -992,5 +996,12 @@ export class SqliteCoachStore implements CoachStore {
            updated_at = excluded.updated_at`
       )
       .run(entry.dateKey, entry.kind, entry.summary, entry.createdAt, entry.updatedAt);
+  }
+
+  async tryClaimTelegramUpdate(updateId: number, nowIso: string = new Date().toISOString()): Promise<boolean> {
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO telegram_processed_updates (update_id, processed_at) VALUES (?, ?)')
+      .run(updateId, nowIso);
+    return Number(res.changes) > 0;
   }
 }

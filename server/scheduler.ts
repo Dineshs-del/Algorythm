@@ -10,6 +10,7 @@ import {
 } from '../shared/algorythm.ts';
 import type { CoachStore } from '../shared/db-interface.ts';
 import { ensureDailyPlan, ensureWeeklyPlan, finalizeWeekAndPlanNext } from '../shared/planner.ts';
+import { sendProactiveToTelegram } from '../shared/telegram.ts';
 import {
   addDays,
   buildReminderDedupeKey,
@@ -31,14 +32,23 @@ async function deliverProactive(
   msg: ProactiveMessage,
   nowIso: string
 ): Promise<void> {
-  const pushRes = await sendPushToAll(store, {
-    title: msg.title,
-    body: msg.body,
-    url: msg.url,
-    tag: dedupeKey,
-  });
+  const [pushRes, tgSent] = await Promise.all([
+    sendPushToAll(store, {
+      title: msg.title,
+      body: msg.body,
+      url: msg.url,
+      tag: dedupeKey,
+    }),
+    sendProactiveToTelegram(
+      {
+        botToken: process.env.TELEGRAM_BOT_TOKEN,
+        chatId: process.env.TELEGRAM_CHAT_ID,
+      },
+      msg.chatText
+    ),
+  ]);
   await store.appendChatMessage(makeProactiveChatMessage(msg.chatText, msg.mood, nowIso));
-  await store.recordNotificationSent(dedupeKey, kind, pushRes.sent);
+  await store.recordNotificationSent(dedupeKey, kind, pushRes.sent + tgSent);
   recentKeys.push(dedupeKey);
 }
 
