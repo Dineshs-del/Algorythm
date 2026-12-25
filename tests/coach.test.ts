@@ -973,7 +973,7 @@ test('Algorythm pattern memory, proactive cap, quiet hours, and swappable AI pro
   // 5. Swappable AI providers
   const defaultGem = resolveAiProvider({ GEMINI_API_KEY: 'k' });
   assert.equal(defaultGem.kind, 'gemini');
-  assert.equal(defaultGem.model, 'gemini-helium');
+  assert.equal(defaultGem.model, 'gemini-3.5-flash-lite');
   assert.equal(defaultGem.configured, true);
 
   const openai = resolveAiProvider({
@@ -3137,6 +3137,274 @@ test('chat latency optimizations: thinking_level, compact preload, parallel read
     db.close();
   }
 });
+
+test('full solved context, unsolved suggestions tool, conversation memory, and Telegram parity', async () => {
+  const db = createCountingD1();
+  const realFetch = globalThis.fetch;
+  const tgCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    tgCalls.push({
+      url: String(url),
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const store = new D1CoachStore(db as unknown as ConstructorParameters<typeof D1CoachStore>[0]);
+    await store.ensureSeeded();
+    await store.updateSettings({
+      importCompleted: true,
+      profileTotalSolved: 2,
+      lastSuccessfulSyncAt: new Date().toISOString(),
+    });
+    const todayKey = getIstDateKey();
+    const nowIso = new Date().toISOString();
+
+    // Seed solved, attempted, revision, and check-in records
+    await store.upsertSolvedRecord({
+      slug: 'two-sum',
+      status: 'solved',
+      firstAcceptedAt: nowIso,
+      lastAcceptedAt: nowIso,
+      failedAttempts: 1,
+      lastFailedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    await store.upsertSolvedRecord({
+      slug: 'valid-anagram',
+      status: 'solved',
+      firstAcceptedAt: nowIso,
+      lastAcceptedAt: nowIso,
+      failedAttempts: 0,
+      lastFailedAt: null,
+      updatedAt: nowIso,
+    });
+    await store.upsertSolvedRecord({
+      slug: 'contains-duplicate',
+      status: 'attempted',
+      firstAcceptedAt: null,
+      lastAcceptedAt: null,
+      failedAttempts: 3,
+      lastFailedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    await store.upsertRevision({
+      id: 'rev_two_sum',
+      slug: 'two-sum',
+      stage: 1,
+      dueDate: todayKey,
+      scheduledAt: nowIso,
+      reason: 'failed_before_solve',
+      status: 'pending',
+      completedAt: null,
+    });
+    await store.upsertDailyCheckIn({
+      dateKey: todayKey,
+      summary: 'Reviewed hash maps and edge cases for college lab.',
+      kind: 'work',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    // Prior assistant message with changedEntities — must be preserved in memory
+    await store.appendChatMessage({
+      id: 'msg_u_prev',
+      role: 'user',
+      content: 'Note that I struggle with sliding window off-by-one bugs.',
+      changedEntities: [],
+      toolEvents: [],
+      createdAt: nowIso,
+      origin: 'user',
+    });
+    await store.appendChatMessage({
+      id: 'msg_a_prev',
+      role: 'assistant',
+      content: 'Got it, noted for future practice.',
+      changedEntities: ['Saved weak spot note: sliding window off-by-one bugs'],
+      toolEvents: [],
+      createdAt: nowIso,
+      origin: 'assistant',
+    });
+
+    await ensureDailyPlan(store, todayKey);
+    const todayItems = await store.listAssignmentsByDate(todayKey);
+    const todayPendingNewSlugs = new Set(
+      todayItems
+        .filter((a) => a.status === 'pending' && a.source !== 'revision')
+        .map((a) => a.slug)
+    );
+
+    // 1. Prompt contains complete solved list, attempted, revisions, topic coverage, sync status, check-ins, and saved changes
+    let capturedSystem = '';
+    let capturedInput: unknown[] = [];
+    db.resetQueryCount();
+    await runCoachAgentTurn({
+      store,
+      runSync: async () => ({
+        ok: true,
+        status: 'ok',
+        mode: 'manual',
+        fetchedCount: 0,
+        solvedCount: 0,
+        newlyMarkedSolved: [],
+        failedAttemptSlugs: [],
+        hasMore: false,
+        cursorSkip: 0,
+        message: 'ok',
+      }),
+      userMessage: 'Did I already solve two-sum? What should I try next?',
+      logTimings: false,
+      createStream: async (params) => {
+        capturedSystem = params.systemInstruction;
+        capturedInput = params.input;
+        return fakeStream([
+          { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+          { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Yes, you already solved Two Sum.' } },
+          { event_type: 'interaction.completed' },
+        ]);
+      },
+      callbacks: {},
+    });
+    const warmD1Queries = db.getQueryCount();
+    console.log(`[D1 query count] Warm chat turn with FULL solved context: ${warmD1Queries}`);
+    assert.ok(warmD1Queries <= 25, `Warm chat turn used ${warmD1Queries} D1 queries`);
+
+    assert.match(capturedSystem, /LeetCode sync status:.*Full LeetCode history import: complete/);
+    assert.match(capturedSystem, /Topic coverage \(weakest to strongest/);
+    assert.match(capturedSystem, /Already solved problems \(2 tracked; COMPLETE LIST/);
+    assert.match(capturedSystem, /two-sum/);
+    assert.match(capturedSystem, /valid-anagram/);
+    assert.match(capturedSystem, /Attempted but NOT yet solved \(1\):.*contains-duplicate/);
+    assert.match(capturedSystem, /Active revisions \(ONLY solved problems allowed to be scheduled again\):/);
+    assert.match(capturedSystem, /Recent check-ins \(last 7 days\):/);
+    assert.match(capturedSystem, /NEVER repeat already-solved problems/i);
+
+    const historyText = JSON.stringify(capturedInput);
+    assert.match(historyText, /Saved earlier: Saved weak spot note: sliding window off-by-one bugs/);
+
+    // 2. get_unsolved_suggestions is read-only and never returns solved or today's pending new assignments
+    const toolDef = TOOL_DEFINITIONS.find((t) => t.name === 'get_unsolved_suggestions');
+    assert.ok(toolDef);
+    assert.equal(toolDef.mutates, false);
+    const sugOut = await executeCoachTool(
+      'get_unsolved_suggestions',
+      { difficulty: 'Easy', limit: 5 },
+      {
+        store,
+        runSync: async () => ({
+          ok: true,
+          status: 'ok',
+          mode: 'manual',
+          fetchedCount: 0,
+          solvedCount: 0,
+          newlyMarkedSolved: [],
+          failedAttemptSlugs: [],
+          hasMore: false,
+          cursorSkip: 0,
+          message: 'ok',
+        }),
+      }
+    );
+    assert.equal(sugOut.ok, true);
+    const sugResult = sugOut.data as {
+      problems: Array<{ slug: string; difficulty: string | null }>;
+    };
+    assert.ok(sugResult.problems.length >= 1);
+    assert.ok(sugResult.problems.length <= 5);
+    for (const s of sugResult.problems) {
+      assert.equal(s.difficulty, 'Easy');
+      assert.notEqual(s.slug, 'two-sum');
+      assert.notEqual(s.slug, 'valid-anagram');
+      assert.ok(!todayPendingNewSlugs.has(s.slug), `Should exclude today's pending new problem ${s.slug}`);
+    }
+
+    // 3. Telegram /today never prints guessed "Medium" for unverified problems
+    const unverifiedFormatted = formatTodayTelegram(todayKey, 'Practice', [
+      {
+        id: 'asgn_unv',
+        dateKey: todayKey,
+        slug: 'mystery-problem',
+        source: 'new',
+        status: 'pending',
+        carryOverFrom: null,
+        revisionId: null,
+        revisionStage: null,
+        scheduledAt: nowIso,
+        completedAt: null,
+        position: 0,
+        notes: null,
+        problem: {
+          slug: 'mystery-problem',
+          frontendId: null,
+          title: 'Mystery Problem',
+          difficulty: 'Medium',
+          topicTags: [],
+          paidOnly: false,
+          curatedTopic: null,
+          curatedPattern: null,
+          curatedOrder: null,
+          validatedAt: null,
+        },
+      },
+    ]);
+    assert.doesNotMatch(unverifiedFormatted.text, /Medium/);
+
+    // 4. Telegram chat turn forwards thinkingLevel/signal/timeoutMs and stays well under D1 50-query limit
+    let tgSawThinking = '';
+    let tgSawTimeout = 0;
+    let tgSawSignal = false;
+    tgCalls.length = 0;
+    db.resetQueryCount();
+    await processTelegramUpdate(
+      {
+        update_id: 99001,
+        message: {
+          message_id: 50,
+          chat: { id: 123456, type: 'private' },
+          from: { id: 123456 },
+          text: 'How am I doing today?',
+        },
+      },
+      {
+        store,
+        config: { botToken: 'tok', webhookSecret: 'sec', chatId: '123456' },
+        runSync: async () => ({
+          ok: true,
+          status: 'ok',
+          mode: 'manual',
+          fetchedCount: 0,
+          solvedCount: 0,
+          newlyMarkedSolved: [],
+          failedAttemptSlugs: [],
+          hasMore: false,
+          cursorSkip: 0,
+          message: 'ok',
+        }),
+        createAiStream: async (params) => {
+          tgSawThinking = params.thinkingLevel ?? '';
+          tgSawTimeout = params.timeoutMs ?? 0;
+          tgSawSignal = params.signal instanceof AbortSignal;
+          return fakeStream([
+            { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+            { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'You solved two-sum and valid-anagram already.' } },
+            { event_type: 'interaction.completed' },
+          ]);
+        },
+      }
+    );
+    const tgD1Queries = db.getQueryCount();
+    console.log(`[D1 query count] Telegram chat turn: ${tgD1Queries}`);
+    assert.ok(tgD1Queries <= 30, `Telegram chat turn used ${tgD1Queries} D1 queries`);
+    assert.equal(tgSawThinking, 'low');
+    assert.ok(tgSawTimeout > 20_000 && tgSawTimeout <= 25_000, `Expected remaining timeout in (20000, 25000], got ${tgSawTimeout}`);
+    assert.equal(tgSawSignal, true);
+    assert.ok(tgCalls.some((c) => c.url.endsWith('/sendMessage')));
+  } finally {
+    globalThis.fetch = realFetch;
+    db.close();
+  }
+});
+
 
 
 

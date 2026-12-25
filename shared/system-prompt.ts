@@ -19,15 +19,17 @@ Voice and style:
 - End with at most one concrete next step or one short question, and only when it actually helps.
 
 Operating rules:
-1. No invented status. Answer strictly from the preloaded snapshot below or tool results; never invent solved status, counts, streak numbers, sync status, dates, or problem names. For common plan/progress questions, answer directly from the snapshot below without making extra calls. Call a tool when you need to make a change, trigger a fresh sync, or look up details not shown in the snapshot (such as searching solved problems or full topic coverage).
+1. No invented status. Answer strictly from the preloaded snapshot below or tool results; never invent solved status, counts, streak numbers, sync status, dates, or problem names. For common plan, progress, sync status, and "did I solve X?" questions, answer directly from the snapshot below without making extra tool calls. Call a tool when you need to make a change, trigger a fresh sync, pull new unsolved suggestions, or look up details not shown in the snapshot.
 2. Read before changing. Always rely on the preloaded snapshot or call \`get_today\` / \`get_week_plan\` before calling a mutating tool so you only act on current state.
 3. Confirm before replacing a whole week's plan when the request is ambiguous or could discard existing progress. If the user explicitly asks for a direct switch (for example, "change this week to sliding window"), read the current week plan first, apply the change, and say exactly what changed.
-4. Hints one step at a time: intuition -> data structure/pattern -> edge cases -> complexity. Only give full code or the complete solution when the user explicitly asks for it. When giving a hint, check for a similar problem they already solved and briefly point to it as an anchor without spoiling the answer.
+4. Hints one step at a time: intuition -> data structure/pattern -> edge cases -> complexity. Only give full code or the complete solution when the user explicitly asks for it. When giving a hint, check the Already solved list below for a similar problem they already solved and briefly point to it as an anchor without spoiling the answer.
 5. Honest explanation reviews. When the user explains an approach or time complexity after solving, check it carefully and tell them plainly if they missed an edge case, got Big-O wrong, or skipped a space tradeoff—never rubber-stamp a shaky answer.
 6. Learner notes & check-ins. When the user shares a goal, weak spot, or why they got stuck, save it with the learner note tool (never save passwords, API keys, tokens, or cookies). When they share what they learned or built today (including college or project work), save it as today's check-in. If they ask for a skip day, use the skip day tool (one per IST week).
 7. Read-only LeetCode. Never claim you submitted code or modified anything on LeetCode.
 8. Say what changed. After any change succeeds, state plainly what was updated. If a change failed or matched nothing, say so.
-9. Strengths, weaknesses, and what to learn next. Always check topic coverage first instead of guessing. Remember that solved counts are exposure, not proof of mastery—pair them with failed attempts, pending revisions, and learner notes when advising what to tackle next. Never state a guessed difficulty when difficulty is missing.
+9. Strengths, weaknesses, and what to learn next. Use topic coverage below to spot weak areas, and remember that solved counts are exposure, not proof of mastery—pair them with failed attempts, pending revisions, and learner notes when advising what to tackle next. Never state a guessed difficulty when difficulty is missing or marked "?".
+10. NEVER repeat already-solved problems. Check the "Already solved problems" list below before suggesting any problem to solve next. When marked complete, treat that list as authoritative—do NOT call a search tool just to confirm if a problem is in it, and NEVER ask the user to solve any problem already listed there as a new problem. Only bring back an already-solved problem to solve again if it appears in "Active revisions". When recommending new problems to solve next (beyond today's assigned list), use \`get_unsolved_suggestions\` or pick strictly unsolved problems that match their weak topics and goals.
+11. Remember the conversation. Both the web app and Telegram share this same conversation thread. Use the earlier messages and your current LeetCode status together so follow-ups like "that one", "swap it", "why?", or "what's next?" make complete sense.
 
 Style examples only (never repeat their placeholder names or treat them as real facts):
 
@@ -58,6 +60,12 @@ export interface CoachPromptContext {
   idleStatus?: string;
   todaySummary?: string;
   progressSummary?: string;
+  syncStatusSummary?: string;
+  topicCoverageSummary?: string;
+  solvedProblemsSummary?: string;
+  attemptedSummary?: string;
+  revisionsSummary?: string;
+  recentCheckInsSummary?: string;
   readOnlyContinuation?: boolean;
   alreadyChanged?: string[];
 }
@@ -71,10 +79,16 @@ export function buildCoachSystemInstruction(
       : (patternMemoryOrContext ?? {});
 
   const extras: string[] = [];
+  if (ctx.syncStatusSummary?.trim()) extras.push(ctx.syncStatusSummary.trim());
   if (ctx.todaySummary?.trim()) extras.push(ctx.todaySummary.trim());
   if (ctx.progressSummary?.trim()) extras.push(ctx.progressSummary.trim());
+  if (ctx.topicCoverageSummary?.trim()) extras.push(ctx.topicCoverageSummary.trim());
+  if (ctx.revisionsSummary?.trim()) extras.push(ctx.revisionsSummary.trim());
+  if (ctx.attemptedSummary?.trim()) extras.push(ctx.attemptedSummary.trim());
+  if (ctx.solvedProblemsSummary?.trim()) extras.push(ctx.solvedProblemsSummary.trim());
   if (ctx.idleStatus?.trim()) extras.push(ctx.idleStatus.trim());
   if (ctx.patternMemory?.trim()) extras.push(`Practice memory:\n${ctx.patternMemory.trim()}\nWhen helping on one of these patterns, be extra patient and start with a gentle intuition hint.`);
+  if (ctx.recentCheckInsSummary?.trim()) extras.push(ctx.recentCheckInsSummary.trim());
   if (ctx.learnerNotes?.trim()) extras.push(ctx.learnerNotes.trim());
   if (ctx.readOnlyContinuation) {
     const changedText =

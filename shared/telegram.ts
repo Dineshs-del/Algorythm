@@ -1,11 +1,13 @@
 import { runCoachAgentTurn, formatAgentError, type StreamEventLike } from './agent-runner.ts';
 import type { GEMINI_FUNCTION_TOOLS } from './agent-tools.ts';
 import type { CoachStore } from './db-interface.ts';
+import type { ThinkingLevel } from './llm-provider.ts';
 import { parseChatMarkdown, type ChatInlineNode } from './markdown.ts';
 import {
   computeProgress,
   ensureDailyPlan,
   ensureWeeklyPlan,
+  getVerifiedDifficulty,
   markProblemHard,
   skipTodayProblems,
   swapAssignedProblem,
@@ -411,13 +413,14 @@ export function formatTodayTelegram(
     const num = index + 1;
     const prob = item.problem;
     const title = prob?.title ?? item.slug;
-    const diff = prob?.difficulty ?? 'Medium';
+    const diff = getVerifiedDifficulty(prob);
+    const diffSegment = diff ? `${diff} · ` : '';
     const url = `https://leetcode.com/problems/${encodeURIComponent(item.slug)}/`;
     const statusIcon = item.status === 'solved' ? '✅' : '▫️';
     const idPrefix = prob?.frontendId != null ? `#${prob.frontendId} ` : '';
     lines.push(
       `${statusIcon} <b>${num}.</b> <a href="${url}">${escapeTelegramHtml(idPrefix + title)}</a>`,
-      `    ${escapeTelegramHtml(diff)} · ${escapeTelegramHtml(sourceTag(item))}`
+      `    ${escapeTelegramHtml(diffSegment + sourceTag(item))}`
     );
 
     if (item.status === 'pending') {
@@ -614,6 +617,9 @@ export interface ProcessTelegramUpdateDeps {
         input: Array<Record<string, unknown>>;
         systemInstruction: string;
         tools: typeof GEMINI_FUNCTION_TOOLS;
+        thinkingLevel?: ThinkingLevel;
+        signal?: AbortSignal;
+        timeoutMs?: number;
       }) => Promise<AsyncIterable<StreamEventLike>>)
     | null;
 }
@@ -663,16 +669,23 @@ export async function processTelegramUpdate(
 
       await answerTelegramCallbackQuery(botToken, cq.id, toast);
 
-      // Refresh the /today message inline so buttons stay accurate
+      // Refresh the /today message inline so buttons stay accurate (sequential to avoid duplicate D1 reads)
       if (cq.message?.message_id) {
-        const [weekPlan, today] = await Promise.all([
-          ensureWeeklyPlan(deps.store, todayKey),
-          ensureDailyPlan(deps.store, todayKey),
-        ]);
+        const settings = await deps.store.getSettings();
+        const weekPlan = await ensureWeeklyPlan(deps.store, todayKey, { settings });
+        const today = await ensureDailyPlan(deps.store, todayKey, new Date().toISOString(), {
+          settings,
+          weekPlan,
+        });
         const formatted = formatTodayTelegram(
           todayKey,
           weekPlan.topicName ?? 'Practice',
-          today
+          today,
+          {
+            importCompleted: settings.importCompleted,
+            importCursorSkip: settings.importCursorSkip,
+            profileTotalSolved: settings.profileTotalSolved,
+          }
         );
         await editTelegramHtmlMessage(
           botToken,
@@ -713,11 +726,12 @@ export async function processTelegramUpdate(
   }
 
   if (command === '/today') {
-    const [weekPlan, today, settings] = await Promise.all([
-      ensureWeeklyPlan(deps.store, todayKey),
-      ensureDailyPlan(deps.store, todayKey),
-      deps.store.getSettings(),
-    ]);
+    const settings = await deps.store.getSettings();
+    const weekPlan = await ensureWeeklyPlan(deps.store, todayKey, { settings });
+    const today = await ensureDailyPlan(deps.store, todayKey, new Date().toISOString(), {
+      settings,
+      weekPlan,
+    });
     const formatted = formatTodayTelegram(todayKey, weekPlan.topicName ?? 'Practice', today, {
       importCompleted: settings.importCompleted,
       importCursorSkip: settings.importCursorSkip,
@@ -775,6 +789,7 @@ export async function processTelegramUpdate(
       runSync: deps.runSync,
       userMessage: rawText,
       createStream: deps.createAiStream,
+      timeoutMs: 25_000,
       callbacks: {},
     });
 

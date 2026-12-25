@@ -745,6 +745,79 @@ export interface SolvedProblemSearchResult {
   }>;
 }
 
+export interface UnsolvedSuggestionsOptions {
+  topic?: string;
+  difficulty?: 'Easy' | 'Medium' | 'Hard';
+  limit?: number;
+}
+
+export interface UnsolvedSuggestionsResult {
+  topicSlug: string;
+  topicName: string;
+  totalAvailable: number;
+  returned: number;
+  problems: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string;
+    difficulty: Difficulty | null;
+    pattern: string | null;
+    topics: string[];
+    alreadyAttempted: boolean;
+    url: string;
+  }>;
+}
+
+/**
+ * Pure read-only lookup returning guaranteed UNSOLVED, free problems from the catalog.
+ * Defaults to this week's active topic when `topic` is omitted.
+ */
+export async function suggestUnsolvedProblems(
+  store: CoachStore,
+  options: UnsolvedSuggestionsOptions = {},
+  dateKey: string = getIstDateKey()
+): Promise<UnsolvedSuggestionsResult> {
+  const safeLimit = Math.max(1, Math.min(10, Math.floor(options.limit ?? 5)));
+  const [topics, problems, solvedList, weekPlan, todayItems] = await Promise.all([
+    store.listTopics(),
+    store.listProblems(),
+    store.listSolvedRecords(),
+    store.getWeeklyPlan(getWeekStartIst(dateKey)),
+    store.listAssignmentsByDate(dateKey),
+  ]);
+  const topicMap = new Map(topics.map((t) => [t.topicSlug, t.name]));
+  const requestedSlug = options.topic ? resolveTopicSlug(options.topic) : null;
+  const topicSlug = requestedSlug || weekPlan?.topicSlug || topics[0]?.topicSlug || 'arrays-and-hashing';
+  const topicName = topicMap.get(topicSlug) ?? topicSlug;
+
+  const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+  const excludeTodayPending = new Set(
+    todayItems.filter((a) => a.status === 'pending' && a.source !== 'revision').map((a) => a.slug)
+  );
+
+  let candidates = selectCandidatesForTopic(topicSlug, problems, solvedMap, excludeTodayPending);
+  if (options.difficulty) {
+    candidates = candidates.filter((p) => getVerifiedDifficulty(p) === options.difficulty);
+  }
+
+  return {
+    topicSlug,
+    topicName,
+    totalAvailable: candidates.length,
+    returned: Math.min(safeLimit, candidates.length),
+    problems: candidates.slice(0, safeLimit).map((p) => ({
+      slug: p.slug,
+      frontendId: p.frontendId,
+      title: p.title,
+      difficulty: getVerifiedDifficulty(p),
+      pattern: p.curatedPattern,
+      topics: p.topicTags,
+      alreadyAttempted: solvedMap.get(p.slug)?.status === 'attempted',
+      url: `https://leetcode.com/problems/${p.slug}/`,
+    })),
+  };
+}
+
 /**
  * Pure read-only search over the user's solved problems by name/slug, topic, and difficulty.
  * Uses only bulk reads (listSolvedRecords + listProblems) to stay well within D1 limits.

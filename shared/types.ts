@@ -300,6 +300,34 @@ export interface CompactPracticeSummary {
     slug: string;
     pattern: string | null;
   }>;
+  solvedItems: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string | null;
+    difficulty: Difficulty | null;
+    topicTags: string[];
+    curatedTopic: string | null;
+    pattern: string | null;
+    lastAcceptedAt: string | null;
+  }>;
+  attemptedItems: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string | null;
+    difficulty: Difficulty | null;
+    failedAttempts: number;
+    pattern: string | null;
+  }>;
+  activeRevisionItems: Array<{
+    slug: string;
+    frontendId: number | null;
+    title: string | null;
+    difficulty: Difficulty | null;
+    stage: number;
+    dueDate: string;
+    reason: RevisionReason;
+    pattern: string | null;
+  }>;
 }
 
 export type ToolName =
@@ -317,7 +345,8 @@ export type ToolName =
   | 'log_check_in'
   | 'use_skip_day'
   | 'search_solved_problems'
-  | 'get_topic_coverage';
+  | 'get_topic_coverage'
+  | 'get_unsolved_suggestions';
 
 export interface SyncResult {
   ok: boolean;

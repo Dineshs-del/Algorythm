@@ -16,7 +16,7 @@ database_name = "leetcode-coach-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [vars]
-GEMINI_MODEL = "gemini-helium"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 VAPID_SUBJECT = "mailto:you@example.com"
 
 # Set all secrets with `wrangler secret put <NAME>`:

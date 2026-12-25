@@ -11,19 +11,25 @@ import {
 import type { CoachStore } from './db-interface.ts';
 import type { ThinkingLevel } from './llm-provider.ts';
 import { ensureDailyPlan, ensureWeeklyPlan } from './planner.ts';
+import { TOPIC_TAG_ALIASES } from './seed.ts';
 import { buildCoachSystemInstruction } from './system-prompt.ts';
-import { addDays, getIstDateKey, getWeekStartIst } from './timezone.ts';
+import { addDays, formatIstTimestamp, getIstDateKey, getWeekStartIst } from './timezone.ts';
 import type {
   ChatMessage,
+  CoachSettings,
   CompactPracticeSummary,
   DailyAssignment,
+  DailyCheckIn,
   Problem,
+  SyncLogEntry,
   SyncResult,
   ToolEvent,
+  TopicDefinition,
 } from './types.ts';
 
 export const MAX_TOOL_ROUNDS = 5;
 export const DEFAULT_CHAT_TIMEOUT_MS = 28_000;
+const MAX_INLINE_SOLVED_PROBLEMS = 600;
 
 export interface StreamEventLike {
   event_type: string;
@@ -288,7 +294,144 @@ function formatProgressSnapshot(
   if (!importCompleted) {
     parts.push('initial full import still in progress');
   }
-  return `Progress snapshot: ${parts.join(' · ')}. (For topic-by-topic coverage or searching solved problems, call the lookup tools.)`;
+  return `Progress snapshot: ${parts.join(' · ')}. (For searching specific timestamps/URLs or pulling guaranteed unsolved catalog problems, use the lookup tools.)`;
+}
+
+function diffLetter(diff: string | null): string {
+  if (diff === 'Easy') return 'E';
+  if (diff === 'Medium') return 'M';
+  if (diff === 'Hard') return 'H';
+  return '?';
+}
+
+function formatSyncStatusSnapshot(
+  settings: CoachSettings,
+  latestSync: SyncLogEntry | null
+): string {
+  const parts: string[] = [];
+  if (settings.importCompleted) {
+    parts.push('Full LeetCode history import: complete');
+  } else {
+    const progress =
+      settings.profileTotalSolved != null && settings.profileTotalSolved > 0
+        ? `${settings.importCursorSkip}/${settings.profileTotalSolved} imported so far`
+        : `${settings.importCursorSkip} imported so far`;
+    parts.push(`Full LeetCode history import: IN PROGRESS (${progress})`);
+  }
+  parts.push(`Last successful sync: ${formatIstTimestamp(settings.lastSuccessfulSyncAt)}`);
+  if (latestSync) {
+    parts.push(`Latest sync status: ${latestSync.status}`);
+  }
+  if (settings.authWarning) {
+    parts.push(`Auth warning: ${settings.authWarning}`);
+  }
+  return `LeetCode sync status: ${parts.join(' · ')}.`;
+}
+
+function formatTopicCoverageSnapshot(
+  summary: CompactPracticeSummary,
+  topics: TopicDefinition[]
+): string {
+  if (topics.length === 0) return '';
+  const counts = new Map<string, number>();
+  for (const t of topics) counts.set(t.topicSlug, 0);
+
+  for (const item of summary.solvedItems) {
+    const matched = new Set<string>();
+    if (item.curatedTopic && counts.has(item.curatedTopic)) {
+      matched.add(item.curatedTopic);
+    }
+    if (item.topicTags.length > 0) {
+      const lower = new Set(item.topicTags.map((tg) => tg.toLowerCase()));
+      for (const t of topics) {
+        const aliases = TOPIC_TAG_ALIASES[t.topicSlug] ?? [t.topicSlug];
+        if (aliases.some((a) => lower.has(a.toLowerCase()))) {
+          matched.add(t.topicSlug);
+        }
+      }
+    }
+    for (const slug of matched) {
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+    }
+  }
+
+  const ordered = [...topics]
+    .map((t) => ({ name: t.name, count: counts.get(t.topicSlug) ?? 0 }))
+    .sort((a, b) => a.count - b.count);
+  return `Topic coverage (weakest to strongest, solved exposure only): ${ordered
+    .map((r) => `${r.name}: ${r.count}`)
+    .join(', ')}.`;
+}
+
+function formatSolvedProblemsSnapshot(
+  summary: CompactPracticeSummary,
+  importCompleted: boolean
+): string {
+  const items = summary.solvedItems;
+  if (items.length === 0) {
+    return importCompleted
+      ? 'Already solved problems (0 tracked): none recorded yet.'
+      : 'Already solved problems (0 tracked so far — initial full import is still running).';
+  }
+  const shown = items.slice(0, MAX_INLINE_SOLVED_PROBLEMS);
+  const compact = shown
+    .map((it) => {
+      const prefix = it.frontendId != null ? `#${it.frontendId} ` : '';
+      return `${prefix}${it.slug}(${diffLetter(it.difficulty)})`;
+    })
+    .join(', ');
+  const completeness =
+    items.length > MAX_INLINE_SOLVED_PROBLEMS
+      ? `showing ${shown.length} of ${items.length}; call search_solved_problems for the rest`
+      : importCompleted
+        ? 'COMPLETE LIST — never suggest solving any of these again unless in Active revisions'
+        : 'partial list while initial import finishes — never suggest solving any of these again';
+  return `Already solved problems (${items.length} tracked; ${completeness}):\n${compact}`;
+}
+
+function formatAttemptedSnapshot(summary: CompactPracticeSummary): string {
+  const items = summary.attemptedItems;
+  if (items.length === 0) return '';
+  const shown = items.slice(0, 30);
+  const compact = shown
+    .map((it) => {
+      const prefix = it.frontendId != null ? `#${it.frontendId} ` : '';
+      return `${prefix}${it.slug}(${diffLetter(it.difficulty)}, ${it.failedAttempts} fails)`;
+    })
+    .join(', ');
+  const tail = items.length > shown.length ? ` (+${items.length - shown.length} more)` : '';
+  return `Attempted but NOT yet solved (${items.length}): ${compact}${tail}.`;
+}
+
+function formatActiveRevisionsSnapshot(summary: CompactPracticeSummary): string {
+  const items = summary.activeRevisionItems;
+  if (items.length === 0) return 'Active revisions: none due or queued.';
+  const lines = items.slice(0, 20).map((it) => {
+    const prefix = it.frontendId != null ? `#${it.frontendId} ` : '';
+    const title = it.title ?? it.slug;
+    return `- ${prefix}${title} (${it.slug}, stage ${it.stage}, due ${it.dueDate}, ${it.reason})`;
+  });
+  return `Active revisions (ONLY solved problems allowed to be scheduled again):\n${lines.join('\n')}`;
+}
+
+function formatRecentCheckInsSnapshot(checkIns: DailyCheckIn[], todayKey: string): string {
+  const cutoff = addDays(todayKey, -7);
+  const recent = checkIns.filter((c) => c.dateKey >= cutoff).slice(0, 7);
+  if (recent.length === 0) return '';
+  const lines = recent.map((c) => `- ${c.dateKey} [${c.kind}]: ${c.summary.slice(0, 140)}`);
+  return `Recent check-ins (last 7 days):\n${lines.join('\n')}`;
+}
+
+function formatPriorChatMessage(msg: ChatMessage, indexFromEnd: number): string {
+  let content = msg.content;
+  // Gently trim older proactive broadcasts so user conversation stays sharp & fast.
+  if (msg.origin === 'proactive' && indexFromEnd > 6 && content.length > 320) {
+    content = `${content.slice(0, 320)}…`;
+  }
+  if (msg.role === 'assistant' && msg.changedEntities.length > 0) {
+    content += `\n(Saved earlier: ${msg.changedEntities.join(' · ')})`;
+  }
+  return content;
 }
 
 function mergeAbortSignals(
@@ -615,8 +758,8 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       existingToday,
       practiceSummary,
     ] = await Promise.all([
-      store.listChatMessages(12),
-      store.listLearnerNotes(10),
+      store.listChatMessages(24),
+      store.listLearnerNotes(15),
       store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
       store.listAcceptedSubmissionTimestamps(lookbackIso),
       store.getSettings(),
@@ -692,19 +835,34 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       settings.profileTotalSolved,
       settings.importCompleted
     );
+    const syncStatusSummary = formatSyncStatusSnapshot(settings, syncLogs[0] ?? null);
+    const topicCoverageSummary = formatTopicCoverageSnapshot(practiceSummary, topics);
+    const solvedProblemsSummary = formatSolvedProblemsSnapshot(
+      practiceSummary,
+      settings.importCompleted
+    );
+    const attemptedSummary = formatAttemptedSnapshot(practiceSummary);
+    const revisionsSummary = formatActiveRevisionsSnapshot(practiceSummary);
+    const recentCheckInsSummary = formatRecentCheckInsSnapshot(checkIns, todayKey);
     const systemInstruction = buildCoachSystemInstruction({
+      syncStatusSummary,
       todaySummary,
       progressSummary,
+      topicCoverageSummary,
+      revisionsSummary,
+      attemptedSummary,
+      solvedProblemsSummary,
       patternMemory,
+      recentCheckInsSummary,
       learnerNotes: formatLearnerNotesForPrompt(notes),
       idleStatus: formatIdleStatusForPrompt(idleStatus),
       readOnlyContinuation,
       alreadyChanged,
     });
 
-    let workingInput: Array<Record<string, unknown>> = prior.map((m) => ({
+    let workingInput: Array<Record<string, unknown>> = prior.map((m, i) => ({
       type: m.role === 'user' ? 'user_input' : 'model_output',
-      content: [{ type: 'text', text: m.content }],
+      content: [{ type: 'text', text: formatPriorChatMessage(m, prior.length - 1 - i) }],
     }));
 
     if (!skipAppendUserMessage) {

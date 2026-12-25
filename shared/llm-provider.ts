@@ -42,7 +42,7 @@ export function resolveAiProvider(env: AiEnvConfig): ResolvedAiProvider {
   }
 
   const apiKey = env.GEMINI_API_KEY?.trim() || env.AI_API_KEY?.trim() || null;
-  const model = env.GEMINI_MODEL?.trim() || env.AI_MODEL?.trim() || 'gemini-helium';
+  const model = env.GEMINI_MODEL?.trim() || env.AI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   return {
     kind: 'gemini',
     configured: Boolean(apiKey),

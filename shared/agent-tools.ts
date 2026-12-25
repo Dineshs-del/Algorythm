@@ -10,6 +10,7 @@ import {
   searchSolvedProblems,
   setWeekTopicAndReplan,
   skipTodayProblems,
+  suggestUnsolvedProblems,
   swapAssignedProblem,
 } from './planner.ts';
 import { resolveTopicSlug } from './seed.ts';
@@ -296,6 +297,35 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       properties: {},
     },
     zodSchema: z.object({}),
+    mutates: false,
+  },
+  {
+    name: 'get_unsolved_suggestions',
+    description:
+      "Read-only lookup of guaranteed UNSOLVED, free LeetCode problems from the user's study plan catalog (excludes all solved problems and today's already-assigned pending new problems). Use this whenever recommending next problems to solve.",
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        topic: {
+          type: 'string',
+          description: 'Optional topic name or slug (defaults to this week’s active topic).',
+        },
+        difficulty: {
+          type: 'string',
+          enum: ['Easy', 'Medium', 'Hard'],
+          description: 'Optional difficulty filter.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of unsolved problems to return (1 to 10, default 5).',
+        },
+      },
+    },
+    zodSchema: z.object({
+      topic: z.string().max(80).optional(),
+      difficulty: z.enum(['Easy', 'Medium', 'Hard']).optional(),
+      limit: z.number().int().min(1).max(10).optional(),
+    }),
     mutates: false,
   },
 ];
@@ -722,6 +752,23 @@ export async function executeCoachTool(
           summary: weakestNames
             ? `${coverage.totals.solvedTracked} solved · weakest coverage: ${weakestNames}`
             : `${coverage.totals.solvedTracked} solved across core topics`,
+        };
+      }
+
+      case 'get_unsolved_suggestions': {
+        const args = parsed.data as {
+          topic?: string;
+          difficulty?: 'Easy' | 'Medium' | 'Hard';
+          limit?: number;
+        };
+        const result = await suggestUnsolvedProblems(ctx.store, args);
+        return {
+          ok: true,
+          data: result,
+          summary:
+            result.returned === 0
+              ? `No unsolved free problems left for ${result.topicName}`
+              : `Found ${result.returned} unsolved problem(s) in ${result.topicName}`,
         };
       }
     }
