@@ -257,6 +257,29 @@ export class SqliteCoachStore implements CoachStore {
     return out;
   }
 
+  async listTrackedSlugsMissingMetadata(limit = 10): Promise<string[]> {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT sr.slug
+         FROM solved_records sr
+         LEFT JOIN problems p ON p.slug = sr.slug
+         WHERE p.slug IS NULL
+            OR p.frontend_id IS NULL
+            OR p.topic_tags = '[]'
+            OR p.validated_at IS NULL
+         ORDER BY
+           CASE
+             WHEN p.slug IS NULL OR p.frontend_id IS NULL OR p.topic_tags = '[]' THEN 0
+             ELSE 1
+           END,
+           sr.updated_at DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as Array<{ slug: unknown }>;
+    return rows.map((r) => String(r.slug));
+  }
+
   private getUpsertProblemStmt() {
     return this.db.prepare(
       `INSERT INTO problems (

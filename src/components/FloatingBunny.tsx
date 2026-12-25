@@ -12,7 +12,7 @@ import {
 import { getEffectiveViewportHeight, readTelegramSafeInsets } from '../lib/telegram-miniapp.ts';
 import { AlgorythmBunnySlot } from './AlgorythmBunnySlot.tsx';
 
-export type AppScreen = 'today' | 'chat' | 'progress' | 'settings';
+export type AppScreen = 'today' | 'chat' | 'progress' | 'solved' | 'settings';
 
 interface SavedCornerPref {
   side: 'left' | 'right';

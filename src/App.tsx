@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   CalendarCheck,
+  CheckCircle2,
   MessageSquare,
   RefreshCw,
   Settings,
@@ -16,6 +17,7 @@ import { FloatingBunny, type AppScreen } from './components/FloatingBunny.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { SolvedView } from './components/SolvedView.tsx';
 import { TodayView } from './components/TodayView.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { api, setSessionToken, type AppSummaryResponse, type AuthStatus } from './lib/api.ts';
@@ -27,7 +29,13 @@ import { getTelegramInitData, initTelegramMiniApp } from './lib/telegram-miniapp
 
 function readInitialScreen(): AppScreen {
   const param = new URLSearchParams(window.location.search).get('screen');
-  if (param === 'chat' || param === 'progress' || param === 'settings' || param === 'today') {
+  if (
+    param === 'chat' ||
+    param === 'progress' ||
+    param === 'solved' ||
+    param === 'settings' ||
+    param === 'today'
+  ) {
     return param;
   }
   return 'today';
@@ -150,6 +158,7 @@ function deriveBuddyState(params: {
 const NAV_ITEMS: Array<{ id: AppScreen; label: string; icon: typeof CalendarCheck }> = [
   { id: 'today', label: 'Today', icon: CalendarCheck },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'solved', label: 'Solved', icon: CheckCircle2 },
   { id: 'progress', label: 'Progress', icon: BarChart3 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -188,6 +197,7 @@ function CoachApp() {
   });
   const [recentSolveBoost, setRecentSolveBoost] = useState(false);
   const [chatMood, setChatMood] = useState<AvatarMood>('waiting');
+  const [solvedRefreshKey, setSolvedRefreshKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
 
@@ -326,6 +336,7 @@ function CoachApp() {
         if (syncRes.newlyMarkedSolved.length > 0) {
           triggerSolveBoost();
         }
+        setSolvedRefreshKey((k) => k + 1);
         await loadSummary({ silent });
       } catch (err) {
         if (!silent) {
@@ -339,7 +350,7 @@ function CoachApp() {
     [loadSummary, triggerSolveBoost]
   );
 
-  const runFullImportLoop = useCallback(async () => {
+  const runFullImportLoop = useCallback(async (opts?: { resetFirst?: boolean }) => {
     if (autoImportActiveRef.current) return;
     autoImportActiveRef.current = true;
     autoImportStoppedByErrorRef.current = false;
@@ -347,15 +358,20 @@ function CoachApp() {
     setImportState((prev) => ({
       ...prev,
       running: true,
+      imported: opts?.resetFirst ? 0 : prev.imported,
       error: null,
       interrupted: false,
-      statusMessage: 'Starting LeetCode history import…',
+      statusMessage: opts?.resetFirst
+        ? 'Restarting full LeetCode history import…'
+        : 'Starting LeetCode history import…',
     }));
 
     try {
       let keepGoing = true;
+      let shouldReset = Boolean(opts?.resetFirst);
       while (keepGoing && mountedRef.current) {
-        const res = await api.fullImportBatch(false);
+        const res = await api.fullImportBatch(shouldReset);
+        shouldReset = false;
         if (!mountedRef.current) break;
 
         if (!res.ok) {
@@ -385,6 +401,7 @@ function CoachApp() {
           interrupted: false,
         });
 
+        setSolvedRefreshKey((k) => k + 1);
         setSummary((prev) => {
           if (!prev) return prev;
           return {
@@ -406,6 +423,7 @@ function CoachApp() {
       }
 
       if (mountedRef.current) {
+        setSolvedRefreshKey((k) => k + 1);
         await loadSummary({ silent: false });
       }
     } catch (err) {
@@ -672,6 +690,18 @@ function CoachApp() {
                   onDataChanged={() => loadSummary()}
                 />
               )}
+              {screen === 'solved' && (
+                <SolvedView
+                  topics={summary.topics}
+                  leetcodeConfigured={summary.capabilities.leetcodeConfigured}
+                  importState={importState}
+                  onReimportAll={() => {
+                    autoImportStoppedByErrorRef.current = false;
+                    void runFullImportLoop({ resetFirst: true });
+                  }}
+                  refreshKey={solvedRefreshKey}
+                />
+              )}
               {screen === 'progress' && (
                 <ProgressView data={summary} onRefresh={() => loadSummary()} />
               )}
@@ -703,7 +733,7 @@ function CoachApp() {
         {/* Mobile bottom tab bar */}
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-40 grid h-[calc(62px+max(env(safe-area-inset-bottom,0px),var(--tg-safe-bottom,0px)))] grid-cols-4 border-t border-[#EBD1B8] bg-[#FFF9F4] pb-tg-safe lg:hidden"
+          className="fixed bottom-0 left-0 right-0 z-40 grid h-[calc(62px+max(env(safe-area-inset-bottom,0px),var(--tg-safe-bottom,0px)))] grid-cols-5 border-t border-[#EBD1B8] bg-[#FFF9F4] px-0.5 pb-tg-safe lg:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -713,12 +743,12 @@ function CoachApp() {
                 key={item.id}
                 type="button"
                 onClick={() => navigate(item.id)}
-                className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-0.5 text-[10px] font-medium leading-none transition-colors ${
                   active ? 'text-[#BF490E]' : 'text-[#6E4327]'
                 }`}
               >
-                <Icon className="h-5 w-5" aria-hidden="true" />
-                <span>{item.label}</span>
+                <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                <span className="max-w-full truncate">{item.label}</span>
               </button>
             );
           })}

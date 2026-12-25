@@ -225,6 +225,63 @@ export interface WeeklyReview {
   summaryText: string;
 }
 
+export interface TopicCoverageRow {
+  topicSlug: string;
+  name: string;
+  solvedCount: number;
+  totalCurated: number;
+  coveragePct: number | null;
+  attemptedCount: number;
+  easySolved: number;
+  mediumSolved: number;
+  hardSolved: number;
+  unknownDifficultySolved: number;
+}
+
+export interface TopicCoverageResult {
+  totals: {
+    solvedTracked: number;
+    profileTotalSolved: number | null;
+    easySolved: number;
+    mediumSolved: number;
+    hardSolved: number;
+    unknownDifficultySolved: number;
+  };
+  topics: TopicCoverageRow[];
+  weakestTopics: TopicCoverageRow[];
+  strongestTopics: TopicCoverageRow[];
+  note: string;
+}
+
+export interface SolvedOverviewItem {
+  slug: string;
+  frontendId: number | null;
+  title: string;
+  difficulty: Difficulty | null;
+  topicTags: string[];
+  coreTopics: string[];
+  lastAcceptedAt: string | null;
+  url: string;
+}
+
+export interface SolvedOverviewResponse {
+  totals: {
+    solvedTracked: number;
+    profileTotalSolved: number | null;
+    easy: number;
+    medium: number;
+    hard: number;
+    unknown: number;
+  };
+  coreTopics: TopicCoverageRow[];
+  items: SolvedOverviewItem[];
+  filteredCount: number;
+  importCompleted: boolean;
+  importCursorSkip: number;
+  lastSuccessfulSyncAt: string | null;
+  note: string;
+}
+
 export type ToolName =
   | 'get_today'
   | 'get_week_plan'
@@ -239,7 +296,8 @@ export type ToolName =
   | 'delete_learner_note'
   | 'log_check_in'
   | 'use_skip_day'
-  | 'search_solved_problems';
+  | 'search_solved_problems'
+  | 'get_topic_coverage';
 
 export interface SyncResult {
   ok: boolean;
@@ -256,4 +314,5 @@ export interface SyncResult {
   totalSolved?: number | null;
   importCompleted?: boolean;
   replacedCount?: number;
+  metadataBackfilledCount?: number;
 }

@@ -3,6 +3,7 @@ import { computeIdleStatus, containsLikelySecret } from './algorythm.ts';
 import type { CoachStore } from './db-interface.ts';
 import {
   computeProgress,
+  computeTopicCoverage,
   ensureDailyPlan,
   ensureWeeklyPlan,
   markProblemHard,
@@ -284,6 +285,17 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       difficulty: z.enum(['Easy', 'Medium', 'Hard']).optional(),
       limit: z.number().int().min(1).max(25).optional(),
     }),
+    mutates: false,
+  },
+  {
+    name: 'get_topic_coverage',
+    description:
+      'Read-only topic coverage across all tracked solved problems: totals, Easy/Medium/Hard counts, solved count per core topic ordered weakest to strongest, and weakest/strongest topics. Counts are exposure, not proof of mastery.',
+    jsonSchema: {
+      type: 'object',
+      properties: {},
+    },
+    zodSchema: z.object({}),
     mutates: false,
   },
 ];
@@ -698,6 +710,18 @@ export async function executeCoachTool(
             result.totalMatches === 0
               ? 'No matching solved problems found'
               : `Found ${result.totalMatches} solved problem(s) (showing ${result.returned})`,
+        };
+      }
+
+      case 'get_topic_coverage': {
+        const coverage = await computeTopicCoverage(ctx.store);
+        const weakestNames = coverage.weakestTopics.map((t) => `${t.name} (${t.solvedCount})`).join(', ');
+        return {
+          ok: true,
+          data: coverage,
+          summary: weakestNames
+            ? `${coverage.totals.solvedTracked} solved · weakest coverage: ${weakestNames}`
+            : `${coverage.totals.solvedTracked} solved across core topics`,
         };
       }
     }

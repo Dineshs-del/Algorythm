@@ -5,6 +5,7 @@ import type {
   LearnerNote,
   LearnerNoteCategory,
   ProgressSummary,
+  SolvedOverviewResponse,
   SyncLogEntry,
   SyncResult,
   ToolEvent,
@@ -108,6 +109,14 @@ export const api = {
   },
 
   summary: () => apiJson<AppSummaryResponse>('/api/state/summary'),
+  solved: (params?: { q?: string; topic?: string; difficulty?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.q) search.set('q', params.q);
+    if (params?.topic) search.set('topic', params.topic);
+    if (params?.difficulty) search.set('difficulty', params.difficulty);
+    const qs = search.toString();
+    return apiJson<SolvedOverviewResponse>(qs ? `/api/solved?${qs}` : '/api/solved');
+  },
 
   markHard: (id: string) =>
     apiJson<{ ok: boolean; today: DailyAssignment[] }>(`/api/today/${encodeURIComponent(id)}/hard`, {

@@ -23,6 +23,7 @@ export interface CoachStore {
   listProblems(): Promise<Problem[]>;
   getProblem(slug: string): Promise<Problem | null>;
   getProblemsBySlugs(slugs: string[]): Promise<Problem[]>;
+  listTrackedSlugsMissingMetadata(limit?: number): Promise<string[]>;
   upsertProblem(problem: Problem): Promise<void>;
   upsertProblemsBulk(problems: Problem[]): Promise<void>;
 

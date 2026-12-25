@@ -6,17 +6,55 @@ import type {
   CoachSettings,
   DailyAssignment,
   DailyCheckIn,
+  Difficulty,
   IdleStatus,
   Problem,
   ProgressSummary,
   RevisionItem,
   RevisionReason,
+  SolvedOverviewItem,
+  SolvedOverviewResponse,
   SolvedRecord,
+  TopicCoverageResult,
+  TopicCoverageRow,
   TopicDefinition,
   TopicProgressRow,
   WeeklyPlan,
   WeeklyReview,
 } from './types.ts';
+
+export function hasVerifiedDifficulty(p: Problem | undefined | null): boolean {
+  if (!p) return false;
+  if (p.validatedAt) {
+    // Old broken rows written by pre-fix incremental sync stamped validatedAt while leaving
+    // frontendId null and topicTags empty; never trust their placeholder 'Medium'.
+    if (p.frontendId == null && p.topicTags.length === 0) return false;
+    return true;
+  }
+  return Boolean(p.curatedTopic && p.frontendId != null);
+}
+
+export function getVerifiedDifficulty(p: Problem | undefined | null): Difficulty | null {
+  return hasVerifiedDifficulty(p) && p ? p.difficulty : null;
+}
+
+function getCoreTopicSlugsForProblem(p: Problem | undefined, topics: TopicDefinition[]): string[] {
+  if (!p) return [];
+  const matched = new Set<string>();
+  if (p.curatedTopic) {
+    matched.add(p.curatedTopic);
+  }
+  if (p.topicTags.length > 0) {
+    const lowerTags = new Set(p.topicTags.map((t) => t.toLowerCase()));
+    for (const t of topics) {
+      const aliases = TOPIC_TAG_ALIASES[t.topicSlug] ?? [t.topicSlug];
+      if (aliases.some((a) => lowerTags.has(a.toLowerCase()))) {
+        matched.add(t.topicSlug);
+      }
+    }
+  }
+  return Array.from(matched);
+}
 
 export const REVISION_INTERVALS_DAYS = [3, 7, 21] as const;
 
@@ -699,7 +737,7 @@ export interface SolvedProblemSearchResult {
     slug: string;
     frontendId: number | null;
     title: string;
-    difficulty: 'Easy' | 'Medium' | 'Hard';
+    difficulty: Difficulty | null;
     topics: string[];
     pattern: string | null;
     lastAcceptedAt: string | null;
@@ -741,7 +779,7 @@ export async function searchSolvedProblems(
     slug: string;
     frontendId: number | null;
     title: string;
-    difficulty: 'Easy' | 'Medium' | 'Hard';
+    difficulty: Difficulty | null;
     topics: string[];
     pattern: string | null;
     lastAcceptedAt: string | null;
@@ -752,7 +790,7 @@ export async function searchSolvedProblems(
     if (rec.status !== 'solved') continue;
     const prob = problemMap.get(rec.slug);
     const title = prob?.title ?? rec.slug;
-    const difficulty = prob?.difficulty ?? 'Medium';
+    const difficulty = getVerifiedDifficulty(prob);
     const frontendId = prob?.frontendId ?? null;
     const tags = prob?.topicTags ?? [];
     const curatedTopic = prob?.curatedTopic ?? null;
@@ -816,6 +854,234 @@ export async function searchSolvedProblems(
     limit: safeLimit,
     truncated: matches.length > sliced.length,
     problems: sliced,
+  };
+}
+
+function buildTopicCoverageRows(
+  topics: TopicDefinition[],
+  problems: Problem[],
+  solvedList: SolvedRecord[]
+): {
+  rowsWeakestFirst: TopicCoverageRow[];
+  byDifficulty: { easy: number; medium: number; hard: number; unknown: number };
+  solvedTracked: number;
+  problemMap: Map<string, Problem>;
+  coreTopicsBySlug: Map<string, string[]>;
+} {
+  const problemMap = new Map(problems.map((p) => [p.slug, p]));
+  const coreTopicsBySlug = new Map<string, string[]>();
+  const curatedCounts = new Map<string, number>();
+
+  for (const p of problems) {
+    if (p.curatedTopic) {
+      curatedCounts.set(p.curatedTopic, (curatedCounts.get(p.curatedTopic) ?? 0) + 1);
+    }
+    coreTopicsBySlug.set(p.slug, getCoreTopicSlugsForProblem(p, topics));
+  }
+
+  const accMap = new Map<string, TopicCoverageRow>();
+  const curatedSolvedMap = new Map<string, number>();
+  for (const t of topics) {
+    accMap.set(t.topicSlug, {
+      topicSlug: t.topicSlug,
+      name: t.name,
+      solvedCount: 0,
+      totalCurated: curatedCounts.get(t.topicSlug) ?? 0,
+      coveragePct: null,
+      attemptedCount: 0,
+      easySolved: 0,
+      mediumSolved: 0,
+      hardSolved: 0,
+      unknownDifficultySolved: 0,
+    });
+    curatedSolvedMap.set(t.topicSlug, 0);
+  }
+
+  let easy = 0;
+  let medium = 0;
+  let hard = 0;
+  let unknown = 0;
+  let solvedTracked = 0;
+
+  for (const rec of solvedList) {
+    const prob = problemMap.get(rec.slug);
+    const coreSlugs = coreTopicsBySlug.get(rec.slug) ?? [];
+    if (rec.status === 'solved') {
+      solvedTracked++;
+      const diff = getVerifiedDifficulty(prob);
+      if (diff === 'Easy') easy++;
+      else if (diff === 'Medium') medium++;
+      else if (diff === 'Hard') hard++;
+      else unknown++;
+
+      for (const slug of coreSlugs) {
+        const row = accMap.get(slug);
+        if (!row) continue;
+        row.solvedCount++;
+        if (diff === 'Easy') row.easySolved++;
+        else if (diff === 'Medium') row.mediumSolved++;
+        else if (diff === 'Hard') row.hardSolved++;
+        else row.unknownDifficultySolved++;
+        if (prob?.curatedTopic === slug) {
+          curatedSolvedMap.set(slug, (curatedSolvedMap.get(slug) ?? 0) + 1);
+        }
+      }
+    } else if (rec.status === 'attempted') {
+      for (const slug of coreSlugs) {
+        const row = accMap.get(slug);
+        if (row) row.attemptedCount++;
+      }
+    }
+  }
+
+  const orderMap = new Map(topics.map((t) => [t.topicSlug, t.sortOrder]));
+  const rowsWeakestFirst = Array.from(accMap.values()).map((row) => ({
+    ...row,
+    coveragePct:
+      row.totalCurated > 0
+        ? Math.round(((curatedSolvedMap.get(row.topicSlug) ?? 0) / row.totalCurated) * 100)
+        : null,
+  }));
+
+  rowsWeakestFirst.sort((a, b) => {
+    if (a.solvedCount !== b.solvedCount) return a.solvedCount - b.solvedCount;
+    const aPct = a.coveragePct ?? 101;
+    const bPct = b.coveragePct ?? 101;
+    if (aPct !== bPct) return aPct - bPct;
+    if (b.attemptedCount !== a.attemptedCount) return b.attemptedCount - a.attemptedCount;
+    return (orderMap.get(a.topicSlug) ?? 99) - (orderMap.get(b.topicSlug) ?? 99);
+  });
+
+  return {
+    rowsWeakestFirst,
+    byDifficulty: { easy, medium, hard, unknown },
+    solvedTracked,
+    problemMap,
+    coreTopicsBySlug,
+  };
+}
+
+/**
+ * Pure read-only topic coverage across all tracked solved problems (uses 4 bulk reads).
+ * Counts reflect solved exposure/coverage, not proof of mastery.
+ */
+export async function computeTopicCoverage(store: CoachStore): Promise<TopicCoverageResult> {
+  const [topics, problems, solvedList, settings] = await Promise.all([
+    store.listTopics(),
+    store.listProblems(),
+    store.listSolvedRecords(),
+    store.getSettings(),
+  ]);
+  const { rowsWeakestFirst, byDifficulty, solvedTracked } = buildTopicCoverageRows(
+    topics,
+    problems,
+    solvedList
+  );
+  const strongestTopics = [...rowsWeakestFirst].reverse().slice(0, 3);
+  return {
+    totals: {
+      solvedTracked,
+      profileTotalSolved: settings.profileTotalSolved,
+      easySolved: byDifficulty.easy,
+      mediumSolved: byDifficulty.medium,
+      hardSolved: byDifficulty.hard,
+      unknownDifficultySolved: byDifficulty.unknown,
+    },
+    topics: rowsWeakestFirst,
+    weakestTopics: rowsWeakestFirst.slice(0, 3),
+    strongestTopics,
+    note: 'Solved counts reflect topic coverage, not proof of mastery.',
+  };
+}
+
+/**
+ * Computes full solved overview for GET /api/solved and the Solved tab.
+ * Never returns a guessed difficulty. Uses only 4 bulk reads (D1 free-plan friendly).
+ */
+export async function computeSolvedOverview(
+  store: CoachStore,
+  filters?: { q?: string; topic?: string; difficulty?: string }
+): Promise<SolvedOverviewResponse> {
+  const [topics, problems, solvedList, settings] = await Promise.all([
+    store.listTopics(),
+    store.listProblems(),
+    store.listSolvedRecords(),
+    store.getSettings(),
+  ]);
+  const { rowsWeakestFirst, byDifficulty, solvedTracked, problemMap, coreTopicsBySlug } =
+    buildTopicCoverageRows(topics, problems, solvedList);
+
+  const q = filters?.q?.trim().toLowerCase() ?? '';
+  const rawTopic = filters?.topic?.trim().toLowerCase() ?? '';
+  const resolvedTopic = rawTopic ? resolveTopicSlug(rawTopic) : null;
+  const rawDiff = filters?.difficulty?.trim() ?? '';
+
+  const allItems: SolvedOverviewItem[] = [];
+  for (const rec of solvedList) {
+    if (rec.status !== 'solved') continue;
+    const prob = problemMap.get(rec.slug);
+    const coreTopics = coreTopicsBySlug.get(rec.slug) ?? [];
+    allItems.push({
+      slug: rec.slug,
+      frontendId: prob?.frontendId ?? null,
+      title: prob?.title ?? rec.slug,
+      difficulty: getVerifiedDifficulty(prob),
+      topicTags: prob?.topicTags ?? [],
+      coreTopics,
+      lastAcceptedAt: rec.lastAcceptedAt,
+      url: `https://leetcode.com/problems/${encodeURIComponent(rec.slug)}/`,
+    });
+  }
+
+  allItems.sort((a, b) => {
+    const aTime = a.lastAcceptedAt ? Date.parse(a.lastAcceptedAt) : 0;
+    const bTime = b.lastAcceptedAt ? Date.parse(b.lastAcceptedAt) : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    const aId = a.frontendId ?? 999999;
+    const bId = b.frontendId ?? 999999;
+    if (aId !== bId) return aId - bId;
+    return a.title.localeCompare(b.title);
+  });
+
+  const filtered = allItems.filter((item) => {
+    if (rawDiff) {
+      if (rawDiff === 'Unknown') {
+        if (item.difficulty !== null) return false;
+      } else if (item.difficulty !== rawDiff) {
+        return false;
+      }
+    }
+    if (rawTopic) {
+      const coreHit = item.coreTopics.some(
+        (c) => c === rawTopic || (resolvedTopic !== null && c === resolvedTopic)
+      );
+      const tagHit = item.topicTags.some((t) => t.toLowerCase().includes(rawTopic));
+      if (!coreHit && !tagHit) return false;
+    }
+    if (q) {
+      const idStr = item.frontendId != null ? String(item.frontendId) : '';
+      const haystack = `${idStr} ${item.title} ${item.slug} ${item.topicTags.join(' ')}`.toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return {
+    totals: {
+      solvedTracked,
+      profileTotalSolved: settings.profileTotalSolved,
+      easy: byDifficulty.easy,
+      medium: byDifficulty.medium,
+      hard: byDifficulty.hard,
+      unknown: byDifficulty.unknown,
+    },
+    coreTopics: rowsWeakestFirst,
+    items: filtered,
+    filteredCount: filtered.length,
+    importCompleted: settings.importCompleted,
+    importCursorSkip: settings.importCursorSkip,
+    lastSuccessfulSyncAt: settings.lastSuccessfulSyncAt,
+    note: 'Solved counts reflect topic coverage, not proof of mastery.',
   };
 }
 

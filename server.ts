@@ -8,6 +8,7 @@ import { containsLikelySecret } from './shared/algorythm.ts';
 import { createProviderStream } from './shared/llm-provider.ts';
 import {
   computeProgress,
+  computeSolvedOverview,
   ensureDailyPlan,
   ensureWeeklyPlan,
   markProblemHard,
@@ -277,6 +278,14 @@ async function bootstrap() {
   api.get('/progress', async (_req, res) => {
     const progress = await computeProgress(store, getIstDateKey());
     res.json(progress);
+  });
+
+  api.get('/solved', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const topic = typeof req.query.topic === 'string' ? req.query.topic : undefined;
+    const difficulty = typeof req.query.difficulty === 'string' ? req.query.difficulty : undefined;
+    const overview = await computeSolvedOverview(store, { q, topic, difficulty });
+    res.json(overview);
   });
 
   api.post('/week/topic', async (req, res) => {

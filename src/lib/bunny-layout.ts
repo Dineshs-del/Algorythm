@@ -100,7 +100,7 @@ export interface SafeInsets {
  */
 export function computeSafeInsets(
   viewportWidth: number,
-  screen: 'today' | 'chat' | 'progress' | 'settings',
+  screen: 'today' | 'chat' | 'progress' | 'solved' | 'settings',
   extra?: Partial<SafeInsets>
 ): SafeInsets {
   const eTop = extra?.top ?? 0;

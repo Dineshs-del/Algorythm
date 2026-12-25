@@ -20,8 +20,9 @@ import {
   runCoachAgentTurn,
   type StreamEventLike,
 } from '../shared/agent-runner.ts';
-import { executeCoachTool } from '../shared/agent-tools.ts';
+import { TOOL_DEFINITIONS, executeCoachTool } from '../shared/agent-tools.ts';
 import {
+  probeLeetCodeCore,
   runFullImportBatchCore,
   runIncrementalSyncCore,
 } from '../shared/leetcode-core.ts';
@@ -33,9 +34,12 @@ import {
 } from '../shared/system-prompt.ts';
 import {
   computeProgress,
+  computeSolvedOverview,
+  computeTopicCoverage,
   ensureDailyPlan,
   ensureWeeklyPlan,
   finalizeWeekAndPlanNext,
+  getVerifiedDifficulty,
   markProblemHard,
   reconcileSolvedAssignments,
   replacePreSolvedTodayAssignments,
@@ -582,6 +586,7 @@ function makeLeetCodeFetchMock(opts: {
     topicTags: Array<{ slug: string; name: string }>;
   }>;
   totalQuestions?: number;
+  onQuestionMetadata?: (body: { query?: string; variables?: Record<string, unknown> }) => Response;
 }) {
   return async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
@@ -594,12 +599,41 @@ function makeLeetCodeFetchMock(opts: {
     } else if (q.includes('submissionList')) {
       data = { submissionList: { hasNext: false, submissions: opts.submissions ?? [] } };
     } else if (q.includes('questionList')) {
+      if (!/questions\s*:\s*data\s*\{/.test(q)) {
+        return new Response(
+          JSON.stringify({
+            errors: [{ message: "Cannot query field 'questions' on type 'QuestionListNode'. Did you mean 'data'?" }],
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       data = {
         problemsetQuestionList: {
           total: opts.totalQuestions ?? (opts.questions?.length ?? 0),
           questions: opts.questions ?? [],
         },
       };
+    } else if (q.includes('questionMetadataBatch')) {
+      if (opts.onQuestionMetadata) {
+        return opts.onQuestionMetadata(body);
+      }
+      const vars = (body as { variables?: Record<string, string> }).variables ?? {};
+      const aliasMatches = Array.from(q.matchAll(/\b(q\d+)\s*:\s*question\s*\(/g));
+      const out: Record<string, unknown> = {};
+      for (const m of aliasMatches) {
+        const alias = m[1];
+        const idx = Number(alias.slice(1));
+        const slug = vars[`s${idx}`];
+        out[alias] = {
+          frontendQuestionId: String(900 + idx),
+          title: slug ? slug.replace(/-/g, ' ') : `Problem ${idx}`,
+          titleSlug: slug ?? `problem-${idx}`,
+          difficulty: idx % 3 === 0 ? 'Easy' : idx % 3 === 1 ? 'Medium' : 'Hard',
+          paidOnly: false,
+          topicTags: [{ slug: 'array', name: 'Array' }],
+        };
+      }
+      data = out;
     } else {
       throw new Error(`Unexpected GraphQL query in mock: ${q}`);
     }
@@ -2358,6 +2392,14 @@ test('Full import gating, resumable batches, pre-solved replacement, and solved-
     const skip = parsed.variables?.skip ?? 0;
     const limit = parsed.variables?.limit ?? 2;
     seenSkips.push(skip);
+    if (!/questions\s*:\s*data\s*\{/.test(parsed.query)) {
+      return new Response(
+        JSON.stringify({
+          errors: [{ message: "Cannot query field 'questions' on type 'QuestionListNode'." }],
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     return new Response(
       JSON.stringify({
         data: {
@@ -2493,6 +2535,270 @@ test('Full import gating, resumable batches, pre-solved replacement, and solved-
       { store, runSync: stubSync }
     );
     assert.equal(badLimit.ok, false);
+  } finally {
+    globalThis.fetch = realFetch;
+    db.close();
+  }
+});
+
+test('LeetCode non-200 error text, probe import check, metadata backfill, no guessed difficulty, /api/solved, and get_topic_coverage', async () => {
+  const realFetch = globalThis.fetch;
+  const db = createCountingD1();
+  const store = new D1CoachStore(db);
+  await store.ensureSeeded();
+
+  try {
+    // 1. Non-200 error includes LeetCode's error text
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ errors: [{ message: "Field 'questions' doesn't exist" }] }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const probeErr = await probeLeetCodeCore({ session: 'fake' });
+    assert.equal(probeErr.ok, false);
+    assert.match(String(probeErr.error ?? ''), /HTTP 400/);
+    assert.match(String(probeErr.error ?? ''), /Field 'questions' doesn't exist/);
+
+    // 2. probeLeetCodeCore runs import query once and reports solved count visible
+    let probeImportCalls = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { query: string };
+      if (parsed.query.includes('userStatus')) {
+        return new Response(JSON.stringify({ data: { userStatus: { isSignedIn: true, username: 'dinesh' } } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (parsed.query.includes('userProblemsSolved')) {
+        return new Response(
+          JSON.stringify({
+            data: { matchedUser: { submitStatsGlobal: { acSubmissionNum: [{ difficulty: 'All', count: 87 }] } } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (parsed.query.includes('questionList')) {
+        probeImportCalls++;
+        assert.match(parsed.query, /questions\s*:\s*data\s*\{/);
+        return new Response(
+          JSON.stringify({
+            data: {
+              problemsetQuestionList: {
+                total: 87,
+                questions: [
+                  {
+                    frontendQuestionId: '1',
+                    title: 'Two Sum',
+                    titleSlug: 'two-sum',
+                    difficulty: 'Easy',
+                    paidOnly: false,
+                    status: 'ac',
+                    topicTags: [{ slug: 'array', name: 'Array' }],
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected query: ${parsed.query}`);
+    }) as typeof fetch;
+
+    const probeOk = await probeLeetCodeCore({ session: 'fake' });
+    assert.equal(probeOk.ok, true);
+    assert.equal(probeOk.importOk, true);
+    assert.equal(probeOk.profileTotal, 87);
+    assert.equal(probeOk.importTotalSolved, 87);
+    assert.equal(probeOk.importSampleCount, 1);
+    assert.equal(probeImportCalls, 1);
+
+    // 3. Seed an old broken row (frontendId: null, topicTags: [], validatedAt set, guessed 'Medium')
+    const nowIso = new Date().toISOString();
+    await store.upsertProblem({
+      slug: 'old-broken-problem',
+      frontendId: null,
+      title: 'Old Broken Problem',
+      difficulty: 'Medium',
+      topicTags: [],
+      paidOnly: false,
+      curatedTopic: null,
+      curatedPattern: null,
+      curatedOrder: null,
+      validatedAt: nowIso,
+    });
+    await store.upsertSolvedRecord({
+      slug: 'old-broken-problem',
+      status: 'solved',
+      firstAcceptedAt: nowIso,
+      lastAcceptedAt: nowIso,
+      failedAttempts: 0,
+      lastFailedAt: null,
+      updatedAt: nowIso,
+    });
+
+    // Before backfill, difficulty must NOT be reported as guessed 'Medium'
+    assert.equal(getVerifiedDifficulty(await store.getProblem('old-broken-problem')), null);
+    const beforeOverview = await computeSolvedOverview(store);
+    assert.equal(beforeOverview.totals.medium, 0);
+    assert.equal(beforeOverview.totals.unknown, 1);
+    assert.equal(beforeOverview.items[0].difficulty, null);
+
+    // 4. Incremental sync backfills BOTH newly solved unknown problem AND old broken row in ONE aliased request
+    const baseTs = Math.floor(Date.now() / 1000) - 120;
+    let metaBatchRequests = 0;
+    let seenMetaSlugs: string[] = [];
+    globalThis.fetch = makeLeetCodeFetchMock({
+      submissions: [
+        {
+          id: 'sub_brand_new_1',
+          title: 'Brand New Hard',
+          titleSlug: 'brand-new-hard',
+          timestamp: String(baseTs),
+          statusDisplay: 'Accepted',
+          lang: 'cpp',
+        },
+      ],
+      onQuestionMetadata: (body) => {
+        metaBatchRequests++;
+        const vars = (body.variables ?? {}) as Record<string, string>;
+        seenMetaSlugs = Object.values(vars);
+        const data: Record<string, unknown> = {};
+        const matches = Array.from((body.query ?? '').matchAll(/\b(q\d+)\s*:\s*question\s*\(/g));
+        for (const m of matches) {
+          const alias = m[1];
+          const slug = vars[`s${alias.slice(1)}`];
+          if (slug === 'old-broken-problem') {
+            data[alias] = {
+              frontendQuestionId: '777',
+              title: 'Old Broken Fixed',
+              titleSlug: 'old-broken-problem',
+              difficulty: 'Easy',
+              paidOnly: false,
+              topicTags: [{ slug: 'hash-table', name: 'Hash Table' }],
+            };
+          } else if (slug === 'brand-new-hard') {
+            data[alias] = {
+              frontendQuestionId: '888',
+              title: 'Brand New Hard',
+              titleSlug: 'brand-new-hard',
+              difficulty: 'Hard',
+              paidOnly: true,
+              topicTags: [{ slug: 'dynamic-programming', name: 'Dynamic Programming' }],
+            };
+          }
+        }
+        return new Response(JSON.stringify({ data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    }) as typeof fetch;
+
+    db.resetQueryCount();
+    const syncRes = await runIncrementalSyncCore(store, { session: 'fake' }, 'incremental');
+    const qWithBackfill = db.getQueryCount();
+    console.log(`[D1 query count] Incremental sync with metadata backfill: ${qWithBackfill}`);
+    assert.equal(syncRes.ok, true);
+    assert.equal(metaBatchRequests, 1);
+    assert.ok(seenMetaSlugs.includes('brand-new-hard'));
+    assert.ok(seenMetaSlugs.includes('old-broken-problem'));
+    assert.equal(syncRes.metadataBackfilledCount, 2);
+    assert.ok(qWithBackfill <= 40, `Expected <= 40 D1 queries, got ${qWithBackfill}`);
+
+    const fixedOld = await store.getProblem('old-broken-problem');
+    assert.equal(fixedOld?.frontendId, 777);
+    assert.equal(fixedOld?.title, 'Old Broken Fixed');
+    assert.equal(fixedOld?.difficulty, 'Easy');
+    assert.deepEqual(fixedOld?.topicTags, ['hash-table']);
+
+    const fixedNew = await store.getProblem('brand-new-hard');
+    assert.equal(fixedNew?.frontendId, 888);
+    assert.equal(fixedNew?.difficulty, 'Hard');
+    assert.equal(fixedNew?.paidOnly, true);
+    assert.deepEqual(fixedNew?.topicTags, ['dynamic-programming']);
+
+    // 5. Metadata fetch failure must NOT fail incremental sync and must leave difficulty unknown
+    globalThis.fetch = makeLeetCodeFetchMock({
+      submissions: [
+        {
+          id: 'sub_meta_fail_1',
+          title: 'Meta Fail Problem',
+          titleSlug: 'meta-fail-problem',
+          timestamp: String(baseTs + 30),
+          statusDisplay: 'Accepted',
+          lang: 'python3',
+        },
+      ],
+      onQuestionMetadata: () =>
+        new Response(JSON.stringify({ errors: [{ message: 'Temporary rate limit' }] }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    }) as typeof fetch;
+
+    const syncResFailMeta = await runIncrementalSyncCore(store, { session: 'fake' }, 'incremental');
+    assert.equal(syncResFailMeta.ok, true, 'Metadata backfill failure must not fail sync');
+    assert.equal(syncResFailMeta.metadataBackfilledCount, 0);
+    assert.equal(getVerifiedDifficulty(await store.getProblem('meta-fail-problem')), null);
+
+    // searchSolvedProblems must never report a guessed Medium for meta-fail-problem
+    const searchUnverified = await searchSolvedProblems(store, { query: 'meta fail' });
+    assert.equal(searchUnverified.totalMatches, 1);
+    assert.equal(searchUnverified.problems[0].difficulty, null);
+    const searchMedium = await searchSolvedProblems(store, { query: 'meta fail', difficulty: 'Medium' });
+    assert.equal(searchMedium.totalMatches, 0);
+
+    // 6. GET /api/solved via Worker returns counts, weakest-to-strongest core topics, and filters cleanly
+    const rawToken = 'test-solved-session-token';
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    await store.createSession(tokenHash, new Date(Date.now() + 60_000).toISOString());
+    db.resetQueryCount();
+    const solvedRes = await worker.fetch(
+      new Request('https://example.test/api/solved', {
+        headers: { Authorization: `Bearer ${rawToken}` },
+      }),
+      { DB: db, ASSETS: { fetch: async () => new Response('ok') } }
+    );
+    const qSolvedApi = db.getQueryCount();
+    console.log(`[D1 query count] GET /api/solved: ${qSolvedApi}`);
+    assert.equal(solvedRes.status, 200);
+    assert.ok(qSolvedApi <= 20, `GET /api/solved used ${qSolvedApi} queries`);
+    const solvedJson = (await solvedRes.json()) as {
+      totals: { solvedTracked: number; easy: number; medium: number; hard: number; unknown: number };
+      coreTopics: Array<{ topicSlug: string; solvedCount: number }>;
+      items: Array<{ slug: string; difficulty: string | null }>;
+    };
+    assert.equal(solvedJson.totals.solvedTracked, 3);
+    assert.equal(solvedJson.totals.easy, 1);
+    assert.equal(solvedJson.totals.medium, 0);
+    assert.equal(solvedJson.totals.hard, 1);
+    assert.equal(solvedJson.totals.unknown, 1);
+    assert.ok(solvedJson.coreTopics[0].solvedCount <= solvedJson.coreTopics[solvedJson.coreTopics.length - 1].solvedCount);
+
+    const unknownOnly = await computeSolvedOverview(store, { difficulty: 'Unknown' });
+    assert.deepEqual(unknownOnly.items.map((i) => i.slug), ['meta-fail-problem']);
+    const dpOnly = await computeSolvedOverview(store, { topic: 'dynamic-programming' });
+    assert.deepEqual(dpOnly.items.map((i) => i.slug), ['brand-new-hard']);
+
+    // 7. Read-only get_topic_coverage tool + system prompt guidance
+    const covDef = TOOL_DEFINITIONS.find((t) => t.name === 'get_topic_coverage');
+    assert.ok(covDef);
+    assert.equal(covDef.mutates, false);
+    const covOut = await executeCoachTool('get_topic_coverage', {}, {
+      store,
+      runSync: async () => syncRes,
+    });
+    assert.equal(covOut.ok, true);
+    const cov = await computeTopicCoverage(store);
+    assert.equal(cov.totals.solvedTracked, 3);
+    assert.equal(cov.totals.unknownDifficultySolved, 1);
+    assert.match(cov.note, /not proof of mastery/i);
+    assert.ok(cov.strongestTopics.some((t) => t.topicSlug === 'dynamic-programming' || t.topicSlug === 'arrays-and-hashing'));
+
+    assert.match(COACH_SYSTEM_INSTRUCTION, /topic coverage/i);
+    assert.match(COACH_SYSTEM_INSTRUCTION, /not proof of mastery/i);
+    assert.match(COACH_SYSTEM_INSTRUCTION, /similar problem they already solved/i);
   } finally {
     globalThis.fetch = realFetch;
     db.close();

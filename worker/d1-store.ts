@@ -319,6 +319,30 @@ export class D1CoachStore implements CoachStore {
     return out;
   }
 
+  async listTrackedSlugsMissingMetadata(limit = 10): Promise<string[]> {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const { results } = await this.db
+      .prepare(
+        `SELECT sr.slug
+         FROM solved_records sr
+         LEFT JOIN problems p ON p.slug = sr.slug
+         WHERE p.slug IS NULL
+            OR p.frontend_id IS NULL
+            OR p.topic_tags = '[]'
+            OR p.validated_at IS NULL
+         ORDER BY
+           CASE
+             WHEN p.slug IS NULL OR p.frontend_id IS NULL OR p.topic_tags = '[]' THEN 0
+             ELSE 1
+           END,
+           sr.updated_at DESC
+         LIMIT ?`
+      )
+      .bind(safeLimit)
+      .all();
+    return results.map((r) => String(r.slug));
+  }
+
   async upsertProblem(p: Problem): Promise<void> {
     await this.prepareUpsertProblem(p).run();
   }

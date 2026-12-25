@@ -25,6 +25,7 @@ import {
 } from '../shared/llm-provider.ts';
 import {
   computeProgress,
+  computeSolvedOverview,
   ensureDailyPlan,
   ensureWeeklyPlan,
   finalizeWeekAndPlanNext,
@@ -640,6 +641,13 @@ export default {
 
       if (url.pathname === '/api/progress' && request.method === 'GET') {
         return jsonResponse(await computeProgress(store, todayKey));
+      }
+
+      if (url.pathname === '/api/solved' && request.method === 'GET') {
+        const q = url.searchParams.get('q') ?? undefined;
+        const topic = url.searchParams.get('topic') ?? undefined;
+        const difficulty = url.searchParams.get('difficulty') ?? undefined;
+        return jsonResponse(await computeSolvedOverview(store, { q, topic, difficulty }));
       }
 
       if (url.pathname === '/api/week/topic' && request.method === 'POST') {

@@ -76,12 +76,36 @@ async function graphqlRequest<T>(
   });
 
   if (res.status === 401 || res.status === 403) {
+    const raw = (await res.text().catch(() => '')).trim().slice(0, 240);
+    const detail = raw ? ` (${raw})` : '';
     throw new LeetCodeAuthError(
-      `LeetCode rejected the request (HTTP ${res.status}). Your LEETCODE_SESSION cookie may be expired or blocked.`
+      `LeetCode rejected the request (HTTP ${res.status}). Your LEETCODE_SESSION cookie may be expired or blocked.${detail}`
     );
   }
   if (!res.ok) {
-    throw new Error(`LeetCode GraphQL HTTP ${res.status}`);
+    const raw = (await res.text().catch(() => '')).trim();
+    let detail = raw.slice(0, 400);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as {
+          errors?: Array<{ message?: string }>;
+          error?: string;
+        };
+        if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+          detail = parsed.errors
+            .map((e) => e.message ?? String(e))
+            .join('; ')
+            .slice(0, 400);
+        } else if (parsed.error) {
+          detail = String(parsed.error).slice(0, 400);
+        }
+      } catch {
+        // keep plain text snippet
+      }
+    }
+    throw new Error(
+      detail ? `LeetCode GraphQL HTTP ${res.status}: ${detail}` : `LeetCode GraphQL HTTP ${res.status}`
+    );
   }
 
   const contentType = res.headers.get('content-type') ?? '';
@@ -180,6 +204,102 @@ async function fetchProfileSolvedTotal(
   }
 }
 
+const QUESTION_LIST_IMPORT_QUERY = `query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+  problemsetQuestionList: questionList(
+    categorySlug: $categorySlug
+    limit: $limit
+    skip: $skip
+    filters: $filters
+  ) {
+    total: totalNum
+    questions: data {
+      frontendQuestionId: questionFrontendId
+      title
+      titleSlug
+      difficulty
+      paidOnly: isPaidOnly
+      status
+      topicTags { slug name }
+    }
+  }
+}`;
+
+interface QuestionDetailNode {
+  frontendQuestionId: string | null;
+  title: string;
+  titleSlug: string;
+  difficulty: string;
+  paidOnly: boolean;
+  topicTags?: Array<{ slug: string; name: string }>;
+}
+
+const VALID_DIFFICULTIES = new Set<Difficulty>(['Easy', 'Medium', 'Hard']);
+export const METADATA_BACKFILL_BATCH_SIZE = 10;
+
+async function fetchQuestionListPage(
+  creds: { session: string; csrf: string },
+  options: { limit: number; skip: number }
+): Promise<QuestionListResponse['problemsetQuestionList']> {
+  const data = await graphqlRequest<QuestionListResponse>(
+    QUESTION_LIST_IMPORT_QUERY,
+    { categorySlug: '', limit: options.limit, skip: options.skip, filters: { status: 'AC' } },
+    creds
+  );
+  if (!data.problemsetQuestionList || !Array.isArray(data.problemsetQuestionList.questions)) {
+    throw new Error('LeetCode questionList returned an unexpected payload shape.');
+  }
+  return data.problemsetQuestionList;
+}
+
+/**
+ * Fetches metadata (frontendId, title, difficulty, paidOnly, topicTags) for up to 10
+ * problem slugs in a single GraphQL request using aliases and variables.
+ */
+export async function fetchQuestionMetadataBatch(
+  slugs: string[],
+  creds: { session: string; csrf: string }
+): Promise<Map<string, QuestionDetailNode>> {
+  const unique = Array.from(new Set(slugs.map((s) => s.trim()).filter(Boolean))).slice(
+    0,
+    METADATA_BACKFILL_BATCH_SIZE
+  );
+  const out = new Map<string, QuestionDetailNode>();
+  if (unique.length === 0) return out;
+
+  const varDefs = unique.map((_, i) => `$s${i}: String!`).join(', ');
+  const selections = unique
+    .map(
+      (_, i) => `q${i}: question(titleSlug: $s${i}) {
+    frontendQuestionId: questionFrontendId
+    title
+    titleSlug
+    difficulty
+    paidOnly: isPaidOnly
+    topicTags { slug name }
+  }`
+    )
+    .join('\n  ');
+  const variables: Record<string, unknown> = {};
+  unique.forEach((slug, i) => {
+    variables[`s${i}`] = slug;
+  });
+
+  const data = await graphqlRequest<Record<string, QuestionDetailNode | null>>(
+    `query questionMetadataBatch(${varDefs}) {\n  ${selections}\n}`,
+    variables,
+    creds
+  );
+
+  for (let i = 0; i < unique.length; i++) {
+    const node = data[`q${i}`];
+    if (!node || !node.titleSlug || !VALID_DIFFICULTIES.has(node.difficulty as Difficulty)) {
+      continue;
+    }
+    out.set(node.titleSlug, node);
+  }
+  return out;
+}
+
 export async function probeLeetCodeCore(rawCreds: LeetCodeCreds) {
   const creds = normalizeCreds(rawCreds);
   if (!creds) {
@@ -188,7 +308,34 @@ export async function probeLeetCodeCore(rawCreds: LeetCodeCreds) {
   try {
     const username = await fetchAuthUser(creds);
     const profileTotal = await fetchProfileSolvedTotal(username, creds);
-    return { ok: true, username, profileTotal };
+    try {
+      const list = await fetchQuestionListPage(creds, { limit: 5, skip: 0 });
+      const first = list.questions[0];
+      return {
+        ok: true,
+        username,
+        profileTotal,
+        importOk: true,
+        importTotalSolved: list.total,
+        importSampleCount: list.questions.length,
+        sampleFieldsOk:
+          list.questions.length === 0 ||
+          Boolean(first?.titleSlug && first?.title && VALID_DIFFICULTIES.has(first?.difficulty)),
+      };
+    } catch (importErr) {
+      const importError = importErr instanceof Error ? importErr.message : String(importErr);
+      return {
+        ok: false,
+        username,
+        profileTotal,
+        importOk: false,
+        importTotalSolved: null,
+        importSampleCount: 0,
+        blocked: importErr instanceof LeetCodeAuthError,
+        importError,
+        error: importError,
+      };
+    }
   } catch (err) {
     return {
       ok: false,
@@ -252,31 +399,7 @@ export async function runFullImportBatchCore(
     const username = await fetchAuthUser(creds);
     const profileTotal = await fetchProfileSolvedTotal(username, creds);
 
-    const data = await graphqlRequest<QuestionListResponse>(
-      `query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
-         problemsetQuestionList: questionList(
-           categorySlug: $categorySlug
-           limit: $limit
-           skip: $skip
-           filters: $filters
-         ) {
-           total: totalNum
-           questions {
-             frontendQuestionId: questionFrontendId
-             title
-             titleSlug
-             difficulty
-             paidOnly: isPaidOnly
-             status
-             topicTags { slug name }
-           }
-         }
-       }`,
-      { categorySlug: '', limit: batchSize, skip, filters: { status: 'AC' } },
-      creds
-    );
-
-    const list = data.problemsetQuestionList;
+    const list = await fetchQuestionListPage(creds, { limit: batchSize, skip });
     const nowIso = new Date().toISOString();
     const slugs = list.questions.map((q) => q.titleSlug);
 
@@ -540,13 +663,13 @@ export async function runIncrementalSyncCore(
           slug: sub.titleSlug,
           frontendId: null,
           title: sub.title,
-          difficulty: 'Medium',
+          difficulty: 'Medium', // placeholder only; validatedAt=null prevents displaying guessed difficulty
           topicTags: [],
           paidOnly: false,
           curatedTopic: null,
           curatedPattern: null,
           curatedOrder: null,
-          validatedAt: nowIso,
+          validatedAt: null,
         };
         problemMap.set(sub.titleSlug, created);
         problemsToWriteMap.set(sub.titleSlug, created);
@@ -645,6 +768,53 @@ export async function runIncrementalSyncCore(
       await store.upsertRevisionsBulk(revisionsToWrite);
     }
 
+    // Backfill real metadata (number, title, difficulty, paidOnly, topicTags) for up to 10
+    // tracked problems lacking them (including old broken rows) in one aliased GraphQL request.
+    // A failure here must never fail the sync itself.
+    let metadataBackfilledCount = 0;
+    try {
+      const newUnknownSlugs = Array.from(problemsToWriteMap.keys());
+      const missingFromDb = await store.listTrackedSlugsMissingMetadata(METADATA_BACKFILL_BATCH_SIZE);
+      const slugsToFetch = Array.from(new Set([...newUnknownSlugs, ...missingFromDb])).slice(
+        0,
+        METADATA_BACKFILL_BATCH_SIZE
+      );
+      if (slugsToFetch.length > 0) {
+        const fetchedMeta = await fetchQuestionMetadataBatch(slugsToFetch, creds);
+        if (fetchedMeta.size > 0) {
+          const needLookup = slugsToFetch.filter((s) => !problemMap.has(s) && fetchedMeta.has(s));
+          if (needLookup.length > 0) {
+            const loaded = await store.getProblemsBySlugs(needLookup);
+            for (const p of loaded) problemMap.set(p.slug, p);
+          }
+          const enriched: Problem[] = [];
+          for (const [slug, node] of fetchedMeta.entries()) {
+            const prevProb = problemMap.get(slug);
+            const nextProb: Problem = {
+              slug,
+              frontendId: Number(node.frontendQuestionId) || prevProb?.frontendId || null,
+              title: node.title || prevProb?.title || slug,
+              difficulty: node.difficulty as Difficulty,
+              topicTags: Array.isArray(node.topicTags) ? node.topicTags.map((t) => t.slug) : [],
+              paidOnly: Boolean(node.paidOnly),
+              curatedTopic: prevProb?.curatedTopic ?? null,
+              curatedPattern: prevProb?.curatedPattern ?? null,
+              curatedOrder: prevProb?.curatedOrder ?? null,
+              validatedAt: nowIso,
+            };
+            problemMap.set(slug, nextProb);
+            enriched.push(nextProb);
+          }
+          if (enriched.length > 0) {
+            await store.upsertProblemsBulk(enriched);
+            metadataBackfilledCount = enriched.length;
+          }
+        }
+      }
+    } catch {
+      // Metadata backfill is best-effort and must never fail incremental sync.
+    }
+
     const newlyMarked = await reconcileSolvedAssignments(store, nowIso, {
       solvedMap,
       revisions: loadedRevisions,
@@ -675,6 +845,7 @@ export async function runIncrementalSyncCore(
       hasMore: false,
       cursorSkip: 0,
       username,
+      metadataBackfilledCount,
       message:
         newlyMarked.length > 0
           ? `Synced ${submissions.length} submissions and marked ${newlyMarked.length} assigned problem(s) solved.`
