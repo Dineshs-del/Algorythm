@@ -343,19 +343,45 @@ async function handleMcpRequest(
   return result === null ? new Response(null, { status: 202 }) : jsonResponse(result);
 }
 
+interface ChatStreamOptions {
+  readOnlyContinuation?: boolean;
+  alreadyChanged?: string[];
+  skipAppendUserMessage?: boolean;
+  signal?: AbortSignal;
+}
+
 function handleChatStream(
   store: D1CoachStore,
   env: Env,
-  userMessage: string
+  userMessage: string,
+  options: ChatStreamOptions = {}
 ): Response {
   const encoder = new TextEncoder();
   const provider = resolveAiProvider(env);
 
   const stream = new ReadableStream({
     async start(controller) {
-      const writeSse = (event: string, data: unknown) => {
-        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      let closed = false;
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // stream already closed or cancelled by client
+        }
       };
+      const writeSse = (event: string, data: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+
+      // Flush an immediate event so Cloudflare starts streaming bytes right away.
+      writeSse('status', { phase: 'thinking' });
 
       if (!provider.configured) {
         writeSse('error', {
@@ -364,29 +390,40 @@ function handleChatStream(
               ? 'AI chat is turned off (AI_PROVIDER=none). Sync, planning, proactive check-ins, and reminders still work normally.'
               : 'No AI model key is configured right now. Sync, planning, proactive check-ins, and reminders keep working without it.',
         });
-        controller.close();
+        safeClose();
         return;
       }
 
+      let errorEmitted = false;
       try {
         await runCoachAgentTurn({
           store,
           runSync: () => runSync(store, env, 'manual'),
           userMessage,
           createStream: (params) => createProviderStream(provider, params),
+          signal: options.signal,
+          readOnlyContinuation: options.readOnlyContinuation,
+          alreadyChanged: options.alreadyChanged,
+          skipAppendUserMessage: options.skipAppendUserMessage,
           callbacks: {
+            onStatus: (phase) => writeSse('status', { phase }),
             onUserSaved: (message) => writeSse('user_saved', { message }),
             onDelta: (text) => writeSse('delta', { text }),
             onToolStart: (name, args) => writeSse('tool_start', { name, args }),
             onToolEnd: (event, changedEntity) => writeSse('tool_end', { event, changedEntity }),
             onDone: (message) => writeSse('done', { message }),
-            onError: (message) => writeSse('error', { message }),
+            onError: (message, meta) => {
+              errorEmitted = true;
+              writeSse('error', { message, ...(meta ?? {}) });
+            },
           },
         });
       } catch (err) {
-        writeSse('error', { message: formatAgentError(err) });
+        if (!errorEmitted) {
+          writeSse('error', { message: formatAgentError(err) });
+        }
       } finally {
-        controller.close();
+        safeClose();
       }
     },
   });
@@ -396,6 +433,7 @@ function handleChatStream(
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
     },
   });
 }
@@ -761,10 +799,23 @@ export default {
       }
 
       if (url.pathname === '/api/chat' && request.method === 'POST') {
-        const body = (await request.json()) as { message?: string };
+        const body = (await request.json()) as {
+          message?: string;
+          readOnlyRetry?: boolean;
+          alreadyChanged?: string[];
+          skipAppendUser?: boolean;
+        };
         const msg = String(body?.message ?? '').trim();
         if (!msg) return jsonResponse({ error: 'Message cannot be empty.' }, 400);
-        return handleChatStream(store, env, msg);
+        const alreadyChanged = Array.isArray(body?.alreadyChanged)
+          ? body.alreadyChanged.map((v) => String(v)).filter(Boolean).slice(0, 20)
+          : [];
+        return handleChatStream(store, env, msg, {
+          readOnlyContinuation: Boolean(body?.readOnlyRetry),
+          alreadyChanged,
+          skipAppendUserMessage: Boolean(body?.skipAppendUser),
+          signal: request.signal,
+        });
       }
 
       if (url.pathname === '/api/notes' && request.method === 'GET') {

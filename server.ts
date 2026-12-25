@@ -440,13 +440,22 @@ async function bootstrap() {
   });
 
   api.post('/chat', async (req, res) => {
-    const schema = z.object({ message: z.string().min(1).max(4000) });
+    const schema = z.object({
+      message: z.string().min(1).max(4000),
+      readOnlyRetry: z.boolean().optional(),
+      alreadyChanged: z.array(z.string().max(240)).max(20).optional(),
+      skipAppendUser: z.boolean().optional(),
+    });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Message cannot be empty.' });
       return;
     }
-    await streamCoachReply(store, runManualSync, parsed.data.message.trim(), res);
+    await streamCoachReply(store, runManualSync, parsed.data.message.trim(), res, {
+      readOnlyContinuation: Boolean(parsed.data.readOnlyRetry),
+      alreadyChanged: parsed.data.alreadyChanged ?? [],
+      skipAppendUserMessage: Boolean(parsed.data.skipAppendUser),
+    });
   });
 
   api.get('/notes', async (_req, res) => {

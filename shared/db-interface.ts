@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   CoachSettings,
+  CompactPracticeSummary,
   DailyAssignment,
   DailyCheckIn,
   LearnerNote,
@@ -38,6 +39,7 @@ export interface CoachStore {
   insertSubmissionsBulk(subs: SubmissionRecord[]): Promise<void>;
   listRecentSubmissions(slug?: string, limit?: number): Promise<SubmissionRecord[]>;
   listAcceptedSubmissionTimestamps(sinceIso?: string): Promise<string[]>;
+  getCompactPracticeSummary(): Promise<CompactPracticeSummary>;
 
   // Weekly Plans
   getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null>;

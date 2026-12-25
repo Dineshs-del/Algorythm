@@ -16,8 +16,10 @@ import {
   shouldAskSolveExplanation,
 } from '../shared/algorythm.ts';
 import {
+  chooseThinkingLevel,
   consumeInteractionStream,
   runCoachAgentTurn,
+  type ChatTimingEvent,
   type StreamEventLike,
 } from '../shared/agent-runner.ts';
 import { TOOL_DEFINITIONS, executeCoachTool } from '../shared/agent-tools.ts';
@@ -2801,6 +2803,337 @@ test('LeetCode non-200 error text, probe import check, metadata backfill, no gue
     assert.match(COACH_SYSTEM_INSTRUCTION, /similar problem they already solved/i);
   } finally {
     globalThis.fetch = realFetch;
+    db.close();
+  }
+});
+
+test('chat latency optimizations: thinking_level, compact preload, parallel read-only tools, safe timings, timeout, and read-only retry', async () => {
+  // 1. chooseThinkingLevel picks low for normal chat, medium for detailed explanation, high for full code/solution
+  assert.equal(chooseThinkingLevel("What's my plan today?"), 'low');
+  assert.equal(chooseThinkingLevel('How am I doing?'), 'low');
+  assert.equal(chooseThinkingLevel('Give me a tiny first hint'), 'low');
+  assert.equal(chooseThinkingLevel('Give me a detailed explanation of sliding window'), 'medium');
+  assert.equal(chooseThinkingLevel('Walk me through why two pointers works'), 'medium');
+  assert.equal(chooseThinkingLevel('Write the full code for Two Sum in Python'), 'high');
+  assert.equal(chooseThinkingLevel('Just give me the complete solution'), 'high');
+
+  // 2. Compact preload: no listProblems / listSolvedRecords / listRevisions / unbounded timestamps before model call
+  const db = createCountingD1();
+  try {
+    const store = new D1CoachStore(db as unknown as ConstructorParameters<typeof D1CoachStore>[0]);
+    await store.ensureSeeded();
+    await store.updateSettings({
+      importCompleted: true,
+      profileTotalSolved: 42,
+      lastSuccessfulSyncAt: new Date().toISOString(),
+    });
+    const todayKey = getIstDateKey();
+    await ensureDailyPlan(store, todayKey);
+    await store.upsertSolvedRecord({
+      slug: 'two-sum',
+      status: 'solved',
+      firstAcceptedAt: new Date().toISOString(),
+      lastAcceptedAt: new Date().toISOString(),
+      failedAttempts: 2,
+      lastFailedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const spyCalls: string[] = [];
+    const seenTimestampBounds: Array<string | undefined> = [];
+    const spyStore = new Proxy(store, {
+      get(target, prop) {
+        const key = String(prop);
+        const val = target[prop as keyof typeof target];
+        if (typeof val !== 'function') return val;
+        return async (...args: unknown[]) => {
+          spyCalls.push(key);
+          if (key === 'listAcceptedSubmissionTimestamps') {
+            seenTimestampBounds.push(args[0] as string | undefined);
+          }
+          return (val as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+
+    const timings: ChatTimingEvent[] = [];
+    let capturedSystem = '';
+    let capturedThinkingLevel = '';
+    const secretSentinel = 'SECRET_USER_TEXT_DO_NOT_LOG_98765';
+    db.resetQueryCount();
+    const reply = await runCoachAgentTurn({
+      store: spyStore,
+      runSync: async () => ({
+        ok: true,
+        status: 'ok',
+        mode: 'manual',
+        fetchedCount: 0,
+        solvedCount: 0,
+        newlyMarkedSolved: [],
+        failedAttemptSlugs: [],
+        hasMore: false,
+        cursorSkip: 0,
+        message: 'ok',
+      }),
+      userMessage: `What's my plan today and how am I doing? ${secretSentinel}`,
+      onTiming: (ev) => timings.push(ev),
+      logTimings: false,
+      createStream: async (params) => {
+        capturedSystem = params.systemInstruction;
+        capturedThinkingLevel = params.thinkingLevel;
+        return (async function* () {
+          yield { event_type: 'step.start', index: 0, step: { type: 'model_output' } };
+          yield {
+            event_type: 'step.delta',
+            index: 0,
+            delta: { type: 'text', text: 'All good — start with your first pending problem.' },
+          };
+          yield { event_type: 'interaction.completed' };
+        })();
+      },
+      callbacks: {},
+    });
+
+    const qCountAfter = db.getQueryCount();
+    console.log(`[D1 query count] Chat 1-call turn (preloaded snapshot): ${qCountAfter}`);
+    assert.ok(qCountAfter <= 25, `Chat 1-call turn used ${qCountAfter} D1 queries`);
+    assert.equal(capturedThinkingLevel, 'low');
+    assert.match(capturedSystem, /Today's plan \(/);
+    assert.match(capturedSystem, /Progress snapshot:/);
+    assert.match(capturedSystem, /42/);
+    assert.equal(reply.toolEvents.length, 0);
+
+    // Ensure full-table reads were NOT executed before the first model call
+    assert.ok(!spyCalls.includes('listProblems'), 'should not call listProblems before first model call');
+    assert.ok(!spyCalls.includes('listSolvedRecords'), 'should not call listSolvedRecords before first model call');
+    assert.ok(!spyCalls.includes('listRevisions'), 'should not call listRevisions before first model call');
+    assert.ok(seenTimestampBounds.length === 1 && typeof seenTimestampBounds[0] === 'string', 'accepted timestamps must be bounded by sinceIso');
+
+    // Timing events must contain durations and NO message text / secrets
+    assert.ok(timings.some((t) => t.phase === 'context'));
+    assert.ok(timings.some((t) => t.phase === 'model' && t.thinkingLevel === 'low' && t.firstTextMs !== null));
+    assert.ok(timings.some((t) => t.phase === 'turn' && t.rounds === 1));
+    assert.ok(!JSON.stringify(timings).includes(secretSentinel), 'timing logs must never include user message text');
+
+    // 3. Read-only tool calls run in parallel, mutating tool calls stay sequential, thought signatures survive replay
+    const originalGetToday = store.getWeeklyPlan.bind(store);
+    let inFlightReadTools = 0;
+    let maxInFlightReadTools = 0;
+    const mutationOrder: string[] = [];
+    const parallelStore = new Proxy(store, {
+      get(target, prop) {
+        const key = String(prop);
+        if (key === 'listTopics') {
+          return async () => {
+            inFlightReadTools++;
+            maxInFlightReadTools = Math.max(maxInFlightReadTools, inFlightReadTools);
+            await new Promise((r) => setTimeout(r, 25));
+            inFlightReadTools--;
+            return target.listTopics();
+          };
+        }
+        if (key === 'upsertLearnerNote') {
+          return async (...args: unknown[]) => {
+            const note = args[0] as { content: string };
+            mutationOrder.push(`start:${note.content}`);
+            await new Promise((r) => setTimeout(r, 15));
+            mutationOrder.push(`end:${note.content}`);
+            return target.upsertLearnerNote(note as never);
+          };
+        }
+        const val = target[prop as keyof typeof target];
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    assert.ok(originalGetToday);
+
+    let round = 0;
+    let replayedThoughtSig: unknown = null;
+    const parallelTimings: ChatTimingEvent[] = [];
+    await runCoachAgentTurn({
+      store: parallelStore,
+      runSync: async () => ({
+        ok: true,
+        status: 'ok',
+        mode: 'manual',
+        fetchedCount: 0,
+        solvedCount: 0,
+        newlyMarkedSolved: [],
+        failedAttemptSlugs: [],
+        hasMore: false,
+        cursorSkip: 0,
+        message: 'ok',
+      }),
+      userMessage: 'Check my progress and save two notes',
+      onTiming: (ev) => parallelTimings.push(ev),
+      logTimings: false,
+      createStream: async (params) => {
+        round++;
+        if (round === 1) {
+          return (async function* () {
+            yield {
+              event_type: 'interaction.completed',
+              interaction: {
+                steps: [
+                  { type: 'thought', signature: 'sig_preserve_me_123' },
+                  { type: 'function_call', id: 'ro_1', name: 'get_week_plan', arguments: {} },
+                  { type: 'function_call', id: 'ro_2', name: 'get_topic_coverage', arguments: {} },
+                  {
+                    type: 'function_call',
+                    id: 'mut_1',
+                    name: 'save_learner_note',
+                    arguments: { category: 'goal', content: 'first-note' },
+                  },
+                  {
+                    type: 'function_call',
+                    id: 'mut_2',
+                    name: 'save_learner_note',
+                    arguments: { category: 'goal', content: 'second-note' },
+                  },
+                ],
+              },
+            };
+          })();
+        }
+        const thoughtStep = params.input.find((s) => s.type === 'thought');
+        replayedThoughtSig = thoughtStep?.signature ?? null;
+        return (async function* () {
+          yield { event_type: 'step.start', index: 0, step: { type: 'model_output' } };
+          yield { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Done!' } };
+          yield { event_type: 'interaction.completed' };
+        })();
+      },
+      callbacks: {},
+    });
+
+    assert.equal(replayedThoughtSig, 'sig_preserve_me_123');
+    assert.ok(maxInFlightReadTools >= 2, `expected parallel read-only tools, got maxInFlight=${maxInFlightReadTools}`);
+    assert.deepEqual(mutationOrder, [
+      'start:first-note',
+      'end:first-note',
+      'start:second-note',
+      'end:second-note',
+    ]);
+    assert.ok(parallelTimings.some((t) => t.phase === 'tool' && t.name === 'get_week_plan' && t.parallel === true));
+    assert.ok(parallelTimings.some((t) => t.phase === 'tool' && t.name === 'save_learner_note' && t.parallel === false));
+
+    // 4. Timeout reports clear message + readOnlyContinuation refuses mutating tools on retry
+    let sawTimeout = false;
+    await assert.rejects(
+      runCoachAgentTurn({
+        store,
+        runSync: async () => ({
+          ok: true,
+          status: 'ok',
+          mode: 'manual',
+          fetchedCount: 0,
+          solvedCount: 0,
+          newlyMarkedSolved: [],
+          failedAttemptSlugs: [],
+          hasMore: false,
+          cursorSkip: 0,
+          message: 'ok',
+        }),
+        userMessage: 'Slow message',
+        timeoutMs: 40,
+        logTimings: false,
+        createStream: async ({ signal }) => {
+          return (async function* () {
+            await new Promise((resolve, reject) => {
+              const t = setTimeout(resolve, 500);
+              signal.addEventListener('abort', () => {
+                clearTimeout(t);
+                reject(signal.reason ?? new Error('aborted'));
+              });
+            });
+            yield { event_type: 'interaction.completed' };
+          })();
+        },
+        callbacks: {
+          onError: (msg, meta) => {
+            sawTimeout = Boolean(meta?.timedOut) && /took too long/i.test(msg);
+          },
+        },
+      }),
+      /took too long/i
+    );
+    assert.equal(sawTimeout, true);
+
+    const notesBeforeRetry = (await store.listLearnerNotes(50)).length;
+    let retryRound = 0;
+    const retryTimings: ChatTimingEvent[] = [];
+    const retryReply = await runCoachAgentTurn({
+      store,
+      runSync: async () => ({
+        ok: true,
+        status: 'ok',
+        mode: 'manual',
+        fetchedCount: 0,
+        solvedCount: 0,
+        newlyMarkedSolved: [],
+        failedAttemptSlugs: [],
+        hasMore: false,
+        cursorSkip: 0,
+        message: 'ok',
+      }),
+      userMessage: 'Save a note again',
+      readOnlyContinuation: true,
+      alreadyChanged: ['Saved learner note'],
+      skipAppendUserMessage: true,
+      onTiming: (ev) => retryTimings.push(ev),
+      logTimings: false,
+      createStream: async () => {
+        retryRound++;
+        if (retryRound === 1) {
+          return (async function* () {
+            yield {
+              event_type: 'interaction.completed',
+              interaction: {
+                steps: [
+                  {
+                    type: 'function_call',
+                    id: 'dup_mut',
+                    name: 'save_learner_note',
+                    arguments: { category: 'goal', content: 'SHOULD_NOT_SAVE_AGAIN' },
+                  },
+                ],
+              },
+            };
+          })();
+        }
+        return (async function* () {
+          yield { event_type: 'step.start', index: 0, step: { type: 'model_output' } };
+          yield { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Already saved earlier.' } };
+          yield { event_type: 'interaction.completed' };
+        })();
+      },
+      callbacks: {},
+    });
+    const notesAfterRetry = (await store.listLearnerNotes(50)).length;
+    assert.equal(notesAfterRetry, notesBeforeRetry, 'readOnlyContinuation must never execute mutating tools');
+    assert.ok(retryReply.changedEntities.includes('Saved learner note'));
+    assert.ok(retryTimings.some((t) => t.phase === 'tool' && t.skipped === true));
+
+    // 5. Worker /api/chat emits immediate thinking status event and X-Accel-Buffering: no
+    const rawToken = 'test-chat-sse-token';
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    await store.createSession(tokenHash, new Date(Date.now() + 60_000).toISOString());
+    const chatRes = await worker.fetch(
+      new Request('https://example.test/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rawToken}`,
+        },
+        body: JSON.stringify({ message: 'hi' }),
+      }),
+      { DB: db, ASSETS: { fetch: async () => new Response('ok') } }
+    );
+    assert.equal(chatRes.headers.get('X-Accel-Buffering'), 'no');
+    assert.match(chatRes.headers.get('Content-Type') ?? '', /text\/event-stream/);
+    const bodyText = await chatRes.text();
+    assert.ok(bodyText.startsWith('event: status\ndata: {"phase":"thinking"}\n\n'));
+  } finally {
     db.close();
   }
 });

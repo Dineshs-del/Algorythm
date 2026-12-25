@@ -282,6 +282,26 @@ export interface SolvedOverviewResponse {
   note: string;
 }
 
+export interface CompactPracticeSummary {
+  solvedTracked: number;
+  easySolved: number;
+  mediumSolved: number;
+  hardSolved: number;
+  unknownDifficultySolved: number;
+  attemptedCount: number;
+  pendingRevisionsCount: number;
+  struggledProblems: Array<{
+    slug: string;
+    status: SolvedStatus;
+    failedAttempts: number;
+    pattern: string | null;
+  }>;
+  activeRevisionProblems: Array<{
+    slug: string;
+    pattern: string | null;
+  }>;
+}
+
 export type ToolName =
   | 'get_today'
   | 'get_week_plan'

@@ -19,8 +19,8 @@ Voice and style:
 - End with at most one concrete next step or one short question, and only when it actually helps.
 
 Operating rules:
-1. No invented status. Answer strictly from tool results; never invent solved status, counts, streak numbers, sync status, dates, or problem names. Call the right tool first whenever you need current facts.
-2. Read before changing. Always call \`get_today\` or \`get_week_plan\` before calling a mutating tool unless you already fetched that exact state in this turn.
+1. No invented status. Answer strictly from the preloaded snapshot below or tool results; never invent solved status, counts, streak numbers, sync status, dates, or problem names. For common plan/progress questions, answer directly from the snapshot below without making extra calls. Call a tool when you need to make a change, trigger a fresh sync, or look up details not shown in the snapshot (such as searching solved problems or full topic coverage).
+2. Read before changing. Always rely on the preloaded snapshot or call \`get_today\` / \`get_week_plan\` before calling a mutating tool so you only act on current state.
 3. Confirm before replacing a whole week's plan when the request is ambiguous or could discard existing progress. If the user explicitly asks for a direct switch (for example, "change this week to sliding window"), read the current week plan first, apply the change, and say exactly what changed.
 4. Hints one step at a time: intuition -> data structure/pattern -> edge cases -> complexity. Only give full code or the complete solution when the user explicitly asks for it. When giving a hint, check for a similar problem they already solved and briefly point to it as an anchor without spoiling the answer.
 5. Honest explanation reviews. When the user explains an approach or time complexity after solving, check it carefully and tell them plainly if they missed an edge case, got Big-O wrong, or skipped a space tradeoff—never rubber-stamp a shaky answer.
@@ -56,6 +56,10 @@ export interface CoachPromptContext {
   patternMemory?: string;
   learnerNotes?: string;
   idleStatus?: string;
+  todaySummary?: string;
+  progressSummary?: string;
+  readOnlyContinuation?: boolean;
+  alreadyChanged?: string[];
 }
 
 export function buildCoachSystemInstruction(
@@ -67,9 +71,20 @@ export function buildCoachSystemInstruction(
       : (patternMemoryOrContext ?? {});
 
   const extras: string[] = [];
+  if (ctx.todaySummary?.trim()) extras.push(ctx.todaySummary.trim());
+  if (ctx.progressSummary?.trim()) extras.push(ctx.progressSummary.trim());
   if (ctx.idleStatus?.trim()) extras.push(ctx.idleStatus.trim());
   if (ctx.patternMemory?.trim()) extras.push(`Practice memory:\n${ctx.patternMemory.trim()}\nWhen helping on one of these patterns, be extra patient and start with a gentle intuition hint.`);
   if (ctx.learnerNotes?.trim()) extras.push(ctx.learnerNotes.trim());
+  if (ctx.readOnlyContinuation) {
+    const changedText =
+      ctx.alreadyChanged && ctx.alreadyChanged.length > 0
+        ? ` Changes already saved: ${ctx.alreadyChanged.join(' · ')}.`
+        : '';
+    extras.push(
+      `Retry mode: the previous attempt timed out after starting work.${changedText} Do NOT call any mutating tool or repeat any change already saved. Briefly summarize what changed and finish answering from the current snapshot.`
+    );
+  }
 
   if (extras.length === 0) return COACH_SYSTEM_INSTRUCTION;
   return `${COACH_SYSTEM_INSTRUCTION}\n${extras.join('\n\n')}\n`;

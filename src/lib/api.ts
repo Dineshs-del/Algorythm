@@ -193,25 +193,48 @@ export const api = {
     }),
 };
 
+export interface StreamErrorMeta {
+  timedOut?: boolean;
+  aborted?: boolean;
+  mutated?: boolean;
+  changedEntities?: string[];
+  userSaved?: boolean;
+}
+
 export interface StreamCallbacks {
+  onStatus?: (phase: 'thinking' | 'checking' | 'writing') => void;
   onUserSaved?: (message: ChatMessage) => void;
   onDelta?: (text: string) => void;
   onToolStart?: (name: string) => void;
   onToolEnd?: (event: ToolEvent, changedEntity: string | null) => void;
   onDone?: (message: ChatMessage) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, meta?: StreamErrorMeta) => void;
+}
+
+export interface StreamChatOptions {
+  readOnlyRetry?: boolean;
+  alreadyChanged?: string[];
+  skipAppendUser?: boolean;
 }
 
 export async function streamChatMessage(
   message: string,
   callbacks: StreamCallbacks,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: StreamChatOptions
 ): Promise<void> {
   const res = await fetch('/api/chat', {
     method: 'POST',
     credentials: 'include',
     headers: buildHeaders(),
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({
+      message,
+      ...(options?.readOnlyRetry ? { readOnlyRetry: true } : {}),
+      ...(options?.alreadyChanged && options.alreadyChanged.length > 0
+        ? { alreadyChanged: options.alreadyChanged }
+        : {}),
+      ...(options?.skipAppendUser ? { skipAppendUser: true } : {}),
+    }),
     signal,
   });
 
@@ -236,45 +259,62 @@ export async function streamChatMessage(
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    let sepIdx: number;
-    while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
-      const rawBlock = buffer.slice(0, sepIdx);
-      buffer = buffer.slice(sepIdx + 2);
-      const lines = rawBlock.split('\n');
-      let eventType = 'message';
-      let dataStr = '';
-      for (const line of lines) {
-        if (line.startsWith('event:')) eventType = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      try {
-        const payload = JSON.parse(dataStr) as Record<string, unknown>;
-        if (eventType === 'user_saved') {
-          callbacks.onUserSaved?.(payload.message as ChatMessage);
-        } else if (eventType === 'delta') {
-          callbacks.onDelta?.(String(payload.text ?? ''));
-        } else if (eventType === 'tool_start') {
-          callbacks.onToolStart?.(String(payload.name ?? ''));
-        } else if (eventType === 'tool_end') {
-          callbacks.onToolEnd?.(
-            payload.event as ToolEvent,
-            payload.changedEntity ? String(payload.changedEntity) : null
-          );
-        } else if (eventType === 'done') {
-          callbacks.onDone?.(payload.message as ChatMessage);
-        } else if (eventType === 'error') {
-          callbacks.onError?.(String(payload.message ?? 'Unknown chat error'));
+      let sepIdx: number;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const rawBlock = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        const lines = rawBlock.split('\n');
+        let eventType = 'message';
+        let dataStr = '';
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventType = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
         }
-      } catch {
-        // Ignore malformed SSE chunk
+        if (!dataStr) continue;
+        try {
+          const payload = JSON.parse(dataStr) as Record<string, unknown>;
+          if (eventType === 'status') {
+            const phase = String(payload.phase ?? '');
+            if (phase === 'thinking' || phase === 'checking' || phase === 'writing') {
+              callbacks.onStatus?.(phase);
+            }
+          } else if (eventType === 'user_saved') {
+            callbacks.onUserSaved?.(payload.message as ChatMessage);
+          } else if (eventType === 'delta') {
+            callbacks.onDelta?.(String(payload.text ?? ''));
+          } else if (eventType === 'tool_start') {
+            callbacks.onToolStart?.(String(payload.name ?? ''));
+          } else if (eventType === 'tool_end') {
+            callbacks.onToolEnd?.(
+              payload.event as ToolEvent,
+              payload.changedEntity ? String(payload.changedEntity) : null
+            );
+          } else if (eventType === 'done') {
+            callbacks.onDone?.(payload.message as ChatMessage);
+          } else if (eventType === 'error') {
+            callbacks.onError?.(String(payload.message ?? 'Unknown chat error'), {
+              timedOut: Boolean(payload.timedOut),
+              aborted: Boolean(payload.aborted),
+              mutated: Boolean(payload.mutated),
+              changedEntities: Array.isArray(payload.changedEntities)
+                ? payload.changedEntities.map((c) => String(c))
+                : undefined,
+              userSaved: Boolean(payload.userSaved),
+            });
+          }
+        } catch {
+          // Ignore malformed SSE chunk
+        }
       }
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 

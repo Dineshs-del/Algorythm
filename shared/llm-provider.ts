@@ -224,13 +224,20 @@ async function* parseOpenAiSseToStreamEvents(
   yield { event_type: 'interaction.completed' };
 }
 
+export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+
+export interface ProviderStreamParams {
+  input: Array<Record<string, unknown>>;
+  systemInstruction: string;
+  tools: typeof GEMINI_FUNCTION_TOOLS;
+  thinkingLevel?: ThinkingLevel;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export async function createProviderStream(
   provider: ResolvedAiProvider,
-  params: {
-    input: Array<Record<string, unknown>>;
-    systemInstruction: string;
-    tools: typeof GEMINI_FUNCTION_TOOLS;
-  }
+  params: ProviderStreamParams
 ): Promise<AsyncIterable<StreamEventLike>> {
   if (!provider.configured || !provider.apiKey || provider.kind === 'none') {
     throw new Error('No AI model is configured right now. Sync, planning, and reminders still work normally.');
@@ -241,14 +248,27 @@ export async function createProviderStream(
       apiKey: provider.apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
-    const stream = await ai.interactions.create({
-      model: provider.model,
-      input: params.input as never,
-      system_instruction: params.systemInstruction,
-      tools: params.tools as never,
-      stream: true,
-      store: false,
-    });
+    const requestOptions: { fetchOptions?: { signal: AbortSignal }; timeout_ms?: number } = {};
+    if (params.signal) {
+      requestOptions.fetchOptions = { signal: params.signal };
+    }
+    if (typeof params.timeoutMs === 'number' && params.timeoutMs > 0) {
+      requestOptions.timeout_ms = params.timeoutMs;
+    }
+    const stream = await ai.interactions.create(
+      {
+        model: provider.model,
+        input: params.input as never,
+        system_instruction: params.systemInstruction,
+        tools: params.tools as never,
+        generation_config: {
+          thinking_level: params.thinkingLevel ?? 'low',
+        },
+        stream: true,
+        store: false,
+      },
+      requestOptions
+    );
     return stream as unknown as AsyncIterable<StreamEventLike>;
   }
 
@@ -259,6 +279,7 @@ export async function createProviderStream(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${provider.apiKey}`,
     },
+    signal: params.signal,
     body: JSON.stringify({
       model: provider.model,
       stream: true,

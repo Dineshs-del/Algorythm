@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Trash2 } from 'lucide-react';
+import { ArrowUp, RotateCcw, Trash2 } from 'lucide-react';
 import type { AvatarMood, ChatMessage } from '../../shared/types.ts';
-import { api, streamChatMessage } from '../lib/api.ts';
+import { api, streamChatMessage, type StreamErrorMeta } from '../lib/api.ts';
 import { BunnyStaticMark } from './AlgorythmBunnySlot.tsx';
 import { ChatMarkdown } from './ChatMarkdown.tsx';
 
@@ -11,6 +11,15 @@ interface ChatViewProps {
   onMoodChange?: (mood: AvatarMood) => void;
   onDataChanged: () => Promise<void>;
 }
+
+interface FailedAttempt {
+  message: string;
+  mutated: boolean;
+  changedEntities: string[];
+  userSaved: boolean;
+}
+
+const CLIENT_CHAT_TIMEOUT_MS = 32_000;
 
 const STARTER_PROMPTS = [
   "What's on my plan today?",
@@ -30,10 +39,20 @@ export function ChatView({
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [draftText, setDraftText] = useState('');
-  const [working, setWorking] = useState(false);
+  const [phase, setPhase] = useState<'thinking' | 'checking' | 'writing'>('thinking');
   const [draftChanges, setDraftChanges] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [failedAttempt, setFailedAttempt] = useState<FailedAttempt | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearRequestTimer = () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -50,59 +69,197 @@ export function ChatView({
       });
     return () => {
       active = false;
+      clearRequestTimer();
+      abortRef.current?.abort();
     };
   }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, draftText, working]);
+  }, [messages, draftText, phase, error]);
 
-  const sendMessage = async (textToSend?: string) => {
+  const sendMessage = async (
+    textToSend?: string,
+    retryOpts?: { readOnlyRetry: boolean; alreadyChanged: string[]; skipAppendUser: boolean }
+  ) => {
     const clean = (textToSend ?? input).trim();
     if (!clean || streaming) return;
+
+    const isRetry = Boolean(retryOpts);
+    const optimisticId = `tmp_${Date.now()}`;
+
     setError(null);
-    setInput('');
+    setFailedAttempt(null);
+    if (!isRetry) setInput('');
     setStreaming(true);
     setDraftText('');
-    setDraftChanges([]);
-    setWorking(false);
+    setDraftChanges(retryOpts?.alreadyChanged ? [...retryOpts.alreadyChanged] : []);
+    setPhase('thinking');
 
-    let mutated = false;
+    // Immediately show the user's message and "Thinking…" state without waiting for the server.
+    if (!isRetry) {
+      const optimisticMsg: ChatMessage = {
+        id: optimisticId,
+        role: 'user',
+        content: clean,
+        toolEvents: [],
+        changedEntities: [],
+        origin: 'user',
+        mood: null,
+        createdAt: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, optimisticMsg]);
+    }
 
-    await streamChatMessage(clean, {
-      onUserSaved: (msg) => {
-        setMessages((prev) => [...prev, msg]);
-      },
-      onDelta: (chunk) => {
-        setDraftText((prev) => prev + chunk);
-      },
-      onToolStart: () => {
-        setWorking(true);
-      },
-      onToolEnd: (_ev, changed) => {
-        setWorking(false);
-        if (changed) {
-          mutated = true;
-          setDraftChanges((prev) => [...prev, changed]);
-        }
-      },
-      onDone: (assistantMsg) => {
-        setMessages((prev) => [...prev, assistantMsg]);
-        setDraftText('');
-        setDraftChanges([]);
-        setWorking(false);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOutLocally = false;
+    let userSaved = Boolean(retryOpts?.skipAppendUser);
+    let mutated = Boolean(retryOpts?.alreadyChanged && retryOpts.alreadyChanged.length > 0);
+    const localChanges: string[] = [...(retryOpts?.alreadyChanged ?? [])];
+    let settled = false;
+
+    const armTimer = () => {
+      clearRequestTimer();
+      timerRef.current = setTimeout(() => {
+        timedOutLocally = true;
+        controller.abort();
+      }, CLIENT_CHAT_TIMEOUT_MS);
+    };
+    armTimer();
+
+    const recordFailure = (msg: string, meta?: StreamErrorMeta) => {
+      if (settled) return;
+      settled = true;
+      clearRequestTimer();
+      const effectiveMutated = Boolean(meta?.mutated) || mutated;
+      const effectiveChanges =
+        meta?.changedEntities && meta.changedEntities.length > 0
+          ? meta.changedEntities
+          : localChanges;
+      const effectiveUserSaved = Boolean(meta?.userSaved) || userSaved;
+
+      setError(msg);
+      setFailedAttempt({
+        message: clean,
+        mutated: effectiveMutated,
+        changedEntities: effectiveChanges,
+        userSaved: effectiveUserSaved,
+      });
+      setDraftText('');
+      setPhase('thinking');
+      setStreaming(false);
+      if (effectiveMutated) {
+        void onDataChanged();
+      }
+    };
+
+    try {
+      await streamChatMessage(
+        clean,
+        {
+          onStatus: (nextPhase) => {
+            armTimer();
+            setPhase(nextPhase);
+          },
+          onUserSaved: (savedMsg) => {
+            armTimer();
+            userSaved = true;
+            setMessages((prev) => {
+              const hasTmp = prev.some((m) => m.id === optimisticId);
+              if (hasTmp) {
+                return prev.map((m) => (m.id === optimisticId ? savedMsg : m));
+              }
+              return [...prev, savedMsg];
+            });
+          },
+          onDelta: (chunk) => {
+            armTimer();
+            setPhase('writing');
+            setDraftText((prev) => prev + chunk);
+          },
+          onToolStart: () => {
+            armTimer();
+            setPhase('checking');
+          },
+          onToolEnd: (_ev, changed) => {
+            armTimer();
+            if (changed) {
+              mutated = true;
+              localChanges.push(changed);
+              setDraftChanges([...localChanges]);
+            }
+          },
+          onDone: (assistantMsg) => {
+            if (settled) return;
+            settled = true;
+            clearRequestTimer();
+            setMessages((prev) => [...prev, assistantMsg]);
+            setDraftText('');
+            setDraftChanges([]);
+            setPhase('thinking');
+            setStreaming(false);
+            setFailedAttempt(null);
+            if (mutated) {
+              void onDataChanged();
+            }
+          },
+          onError: (msg, meta) => {
+            recordFailure(msg, meta);
+          },
+        },
+        controller.signal,
+        retryOpts
+      );
+
+      if (!settled) {
+        recordFailure(
+          mutated
+            ? 'Connection dropped before the reply finished. Any changes shown above are already saved—tap Retry to finish without repeating them.'
+            : 'Connection dropped before the reply finished. Tap Retry to try again.'
+        );
+      }
+    } catch (err) {
+      if (settled) return;
+      if (timedOutLocally) {
+        recordFailure(
+          mutated
+            ? 'Algorythm took too long to finish replying. Any changes shown above are already saved—tap Retry to finish without repeating them.'
+            : 'Algorythm took too long to reply. Tap Retry to try again.'
+        );
+      } else if (err instanceof Error && err.name === 'AbortError') {
+        clearRequestTimer();
         setStreaming(false);
-        if (mutated) {
-          void onDataChanged();
-        }
-      },
-      onError: (msg) => {
-        setError(msg);
-        setDraftText('');
-        setWorking(false);
-        setStreaming(false);
-      },
-    });
+      } else {
+        recordFailure(err instanceof Error ? err.message : 'Something went wrong. Tap Retry to try again.');
+      }
+    } finally {
+      clearRequestTimer();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+    }
+  };
+
+  const handleRetry = () => {
+    if (!failedAttempt || streaming) return;
+    if (failedAttempt.mutated) {
+      void sendMessage(failedAttempt.message, {
+        readOnlyRetry: true,
+        alreadyChanged: failedAttempt.changedEntities,
+        skipAppendUser: true,
+      });
+    } else if (failedAttempt.userSaved) {
+      void sendMessage(failedAttempt.message, {
+        readOnlyRetry: false,
+        alreadyChanged: [],
+        skipAppendUser: true,
+      });
+    } else {
+      // Remove the failed optimistic message before retrying fresh so it isn't duplicated.
+      setMessages((prev) => prev.filter((m) => !m.id.startsWith('tmp_')));
+      void sendMessage(failedAttempt.message);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -114,9 +271,14 @@ export function ChatView({
 
   const handleClear = async () => {
     try {
+      clearRequestTimer();
+      abortRef.current?.abort();
       await api.clearChat();
       setMessages([]);
       setError(null);
+      setFailedAttempt(null);
+      setDraftChanges([]);
+      setDraftText('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not clear history.');
     }
@@ -133,7 +295,9 @@ export function ChatView({
 
   const moodLabel =
     activeMood === 'thinking'
-      ? 'Thinking…'
+      ? phase === 'checking'
+        ? 'Checking your plan…'
+        : 'Thinking…'
       : activeMood === 'solved'
         ? 'Celebrating your progress'
         : activeMood === 'nudge'
@@ -250,7 +414,7 @@ export function ChatView({
               <div className="min-w-0 rounded-3xl bg-[#FFF9F4] px-4 py-3 text-sm leading-relaxed text-[#3B2112] shadow-[0_8px_22px_-14px_rgba(122,62,24,0.2)]">
                 {draftText ? (
                   <ChatMarkdown content={draftText} streaming />
-                ) : working ? (
+                ) : phase === 'checking' ? (
                   'Checking your plan…'
                 ) : (
                   'Thinking…'
@@ -266,8 +430,30 @@ export function ChatView({
         )}
 
         {error && (
-          <div role="alert" className="rounded-2xl bg-[#FCECEB] px-4 py-3 text-sm text-[#991B1B]">
-            {error}
+          <div className="space-y-2">
+            {failedAttempt && failedAttempt.changedEntities.length > 0 && (
+              <div className="ml-0 rounded-2xl bg-[#EAF5EE] px-3.5 py-2 text-xs text-[#1E6B42]">
+                <span className="font-semibold">What changed:</span>{' '}
+                {failedAttempt.changedEntities.join(' · ')}
+              </div>
+            )}
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[#FCECEB] px-4 py-3 text-sm text-[#991B1B]"
+            >
+              <span className="min-w-0 flex-1">{error}</span>
+              {failedAttempt && (
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  disabled={streaming}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-[#991B1B] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#7F1D1D] disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retry
+                </button>
+              )}
+            </div>
           </div>
         )}
         <div ref={bottomRef} />

@@ -6,6 +6,7 @@ import { DEFAULT_TOPICS, SEED_PROBLEMS } from '../shared/seed.ts';
 import type {
   ChatMessage,
   CoachSettings,
+  CompactPracticeSummary,
   DailyAssignment,
   DailyCheckIn,
   Difficulty,
@@ -493,6 +494,97 @@ export class SqliteCoachStore implements CoachStore {
             .all()
     ) as Array<Record<string, unknown>>;
     return rows.map((r) => String(r.submitted_at));
+  }
+
+  async getCompactPracticeSummary(): Promise<CompactPracticeSummary> {
+    const countsRows = this.db
+      .prepare(
+        `SELECT sr.status AS status,
+                CASE WHEN p.validated_at IS NOT NULL THEN p.difficulty ELSE NULL END AS verified_diff,
+                COUNT(*) AS cnt
+         FROM solved_records sr
+         LEFT JOIN problems p ON p.slug = sr.slug
+         WHERE sr.status IN ('solved', 'attempted')
+         GROUP BY sr.status, verified_diff`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const struggledRows = this.db
+      .prepare(
+        `SELECT sr.slug AS slug, sr.status AS status, sr.failed_attempts AS failed_attempts,
+                p.curated_pattern AS curated_pattern, p.topic_tags AS topic_tags, p.curated_topic AS curated_topic
+         FROM solved_records sr
+         LEFT JOIN problems p ON p.slug = sr.slug
+         WHERE sr.failed_attempts > 0
+         ORDER BY sr.failed_attempts DESC, sr.updated_at DESC
+         LIMIT 25`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const revisionRows = this.db
+      .prepare(
+        `SELECT r.slug AS slug, p.curated_pattern AS curated_pattern,
+                p.topic_tags AS topic_tags, p.curated_topic AS curated_topic
+         FROM revision_queue r
+         LEFT JOIN problems p ON p.slug = r.slug
+         WHERE r.status IN ('pending', 'assigned')
+         ORDER BY r.due_date ASC
+         LIMIT 50`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    let solvedTracked = 0;
+    let easySolved = 0;
+    let mediumSolved = 0;
+    let hardSolved = 0;
+    let unknownDifficultySolved = 0;
+    let attemptedCount = 0;
+
+    for (const r of countsRows) {
+      const cnt = Number(r.cnt ?? 0);
+      const status = String(r.status);
+      if (status === 'solved') {
+        solvedTracked += cnt;
+        const diff = r.verified_diff ? String(r.verified_diff) : null;
+        if (diff === 'Easy') easySolved += cnt;
+        else if (diff === 'Medium') mediumSolved += cnt;
+        else if (diff === 'Hard') hardSolved += cnt;
+        else unknownDifficultySolved += cnt;
+      } else if (status === 'attempted') {
+        attemptedCount += cnt;
+      }
+    }
+
+    const pickPattern = (r: Record<string, unknown>): string | null => {
+      if (r.curated_pattern) return String(r.curated_pattern);
+      try {
+        const tags = JSON.parse(String(r.topic_tags ?? '[]'));
+        if (Array.isArray(tags) && tags.length > 0 && tags[0]) return String(tags[0]);
+      } catch {
+        // ignore malformed json
+      }
+      return r.curated_topic ? String(r.curated_topic) : null;
+    };
+
+    return {
+      solvedTracked,
+      easySolved,
+      mediumSolved,
+      hardSolved,
+      unknownDifficultySolved,
+      attemptedCount,
+      pendingRevisionsCount: revisionRows.length,
+      struggledProblems: struggledRows.map((r) => ({
+        slug: String(r.slug),
+        status: String(r.status) as SolvedStatus,
+        failedAttempts: Number(r.failed_attempts ?? 0),
+        pattern: pickPattern(r),
+      })),
+      activeRevisionProblems: revisionRows.slice(0, 25).map((r) => ({
+        slug: String(r.slug),
+        pattern: pickPattern(r),
+      })),
+    };
   }
 
   async getWeeklyPlan(weekStart: string): Promise<WeeklyPlan | null> {

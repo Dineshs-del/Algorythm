@@ -32,17 +32,27 @@ function writeSse(res: Response, event: string, data: unknown): void {
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
+export interface StreamCoachOptions {
+  readOnlyContinuation?: boolean;
+  alreadyChanged?: string[];
+  skipAppendUserMessage?: boolean;
+}
+
 export async function streamCoachReply(
   store: CoachStore,
   runSync: () => Promise<SyncResult>,
   userMessage: string,
-  res: Response
+  res: Response,
+  options: StreamCoachOptions = {}
 ): Promise<void> {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+
+  // Flush immediately so the client gets live streaming feedback before DB/model work.
+  writeSse(res, 'status', { phase: 'thinking' });
 
   const provider = getActiveAiProvider();
   if (!provider.configured) {
@@ -56,24 +66,58 @@ export async function streamCoachReply(
     return;
   }
 
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', onClose);
+
+  let errorEmitted = false;
   try {
     await runCoachAgentTurn({
       store,
       runSync,
       userMessage,
       createStream: (params) => createProviderStream(provider, params),
+      signal: abortController.signal,
+      readOnlyContinuation: options.readOnlyContinuation,
+      alreadyChanged: options.alreadyChanged,
+      skipAppendUserMessage: options.skipAppendUserMessage,
       callbacks: {
-        onUserSaved: (message) => writeSse(res, 'user_saved', { message }),
-        onDelta: (text) => writeSse(res, 'delta', { text }),
-        onToolStart: (name, args) => writeSse(res, 'tool_start', { name, args }),
-        onToolEnd: (event, changedEntity) => writeSse(res, 'tool_end', { event, changedEntity }),
-        onDone: (message) => writeSse(res, 'done', { message }),
-        onError: (message) => writeSse(res, 'error', { message }),
+        onStatus: (phase) => {
+          if (!res.writableEnded) writeSse(res, 'status', { phase });
+        },
+        onUserSaved: (message) => {
+          if (!res.writableEnded) writeSse(res, 'user_saved', { message });
+        },
+        onDelta: (text) => {
+          if (!res.writableEnded) writeSse(res, 'delta', { text });
+        },
+        onToolStart: (name, args) => {
+          if (!res.writableEnded) writeSse(res, 'tool_start', { name, args });
+        },
+        onToolEnd: (event, changedEntity) => {
+          if (!res.writableEnded) writeSse(res, 'tool_end', { event, changedEntity });
+        },
+        onDone: (message) => {
+          if (!res.writableEnded) writeSse(res, 'done', { message });
+        },
+        onError: (message, meta) => {
+          errorEmitted = true;
+          if (!res.writableEnded) {
+            writeSse(res, 'error', { message, ...(meta ?? {}) });
+          }
+        },
       },
     });
   } catch (err) {
-    writeSse(res, 'error', { message: formatAgentError(err) });
+    if (!errorEmitted && !res.writableEnded) {
+      writeSse(res, 'error', { message: formatAgentError(err) });
+    }
   } finally {
-    res.end();
+    res.off('close', onClose);
+    if (!res.writableEnded) res.end();
   }
 }
