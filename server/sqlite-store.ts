@@ -4,14 +4,20 @@ import { DatabaseSync } from 'node:sqlite';
 import type { CoachStore } from '../shared/db-interface.ts';
 import { DEFAULT_TOPICS, SEED_PROBLEMS } from '../shared/seed.ts';
 import type {
+  AgentRole,
+  ChatChannel,
   ChatMessage,
+  ChatRequestRecord,
+  ChatRoutingState,
   CoachSettings,
   CompactPracticeSummary,
   DailyAssignment,
   DailyCheckIn,
   Difficulty,
   LearnerNote,
+  LoginAttemptRecord,
   Problem,
+  ProblemStatementRecord,
   PushSubscriptionRecord,
   RevisionItem,
   RevisionReason,
@@ -21,19 +27,21 @@ import type {
   SubmissionRecord,
   SyncLogEntry,
   TopicDefinition,
+  TutorThread,
   WeeklyPlan,
 } from '../shared/types.ts';
 
 const DEFAULT_SETTINGS: CoachSettings = {
   topicOrder: DEFAULT_TOPICS.map((t) => t.topicSlug),
-  dailyTarget: 3,
+  dailyTarget: 2,
   morningReminderTime: '08:00',
   eveningReminderTime: '21:00',
-  sundaySummaryTime: '19:00',
+  mondaySummaryTime: '08:00',
   timezone: 'Asia/Kolkata',
   importCursorSkip: 0,
   importCompleted: false,
   authWarning: null,
+  publicSyncWarning: null,
   lastCookieWarningNotifiedAt: null,
   lastSuccessfulSyncAt: null,
   leetcodeUsername: null,
@@ -149,6 +157,51 @@ export class SqliteCoachStore implements CoachStore {
     const migration4Path = path.resolve(process.cwd(), 'migrations', '0004_telegram_updates.sql');
     if (fs.existsSync(migration4Path)) {
       this.db.exec(fs.readFileSync(migration4Path, 'utf-8'));
+    }
+    const migration5Path = path.resolve(process.cwd(), 'migrations', '0005_backlog_lockout_chat.sql');
+    if (fs.existsSync(migration5Path)) {
+      this.db.exec(fs.readFileSync(migration5Path, 'utf-8'));
+    }
+    const migration6Path = path.resolve(process.cwd(), 'migrations', '0006_tutor_threads.sql');
+    if (fs.existsSync(migration6Path)) {
+      const m6Sql = fs.readFileSync(migration6Path, 'utf-8');
+      const createOnly = m6Sql
+        .split('\n')
+        .filter((line) => !/^ALTER TABLE/i.test(line.trim()))
+        .join('\n');
+      this.db.exec(createOnly);
+    }
+    const reqCols = this.db.prepare('PRAGMA table_info(chat_requests)').all() as Array<{ name: string }>;
+    const reqColNames = new Set(reqCols.map((c) => c.name));
+    if (!reqColNames.has('agent_role')) {
+      this.db.exec("ALTER TABLE chat_requests ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'main'");
+    }
+    if (!reqColNames.has('problem_slug')) {
+      this.db.exec('ALTER TABLE chat_requests ADD COLUMN problem_slug TEXT');
+    }
+    const migration7Path = path.resolve(
+      process.cwd(),
+      'migrations',
+      '0007_problem_statements_hint_ladder.sql'
+    );
+    if (fs.existsSync(migration7Path)) {
+      const m7Sql = fs.readFileSync(migration7Path, 'utf-8');
+      const createOnly = m7Sql
+        .split('\n')
+        .filter((line) => !/^ALTER TABLE/i.test(line.trim()))
+        .join('\n');
+      this.db.exec(createOnly);
+    }
+    const threadCols = this.db.prepare('PRAGMA table_info(tutor_threads)').all() as Array<{ name: string }>;
+    const threadColNames = new Set(threadCols.map((c) => c.name));
+    if (!threadColNames.has('hint_step')) {
+      this.db.exec('ALTER TABLE tutor_threads ADD COLUMN hint_step INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!threadColNames.has('tried_asked')) {
+      this.db.exec('ALTER TABLE tutor_threads ADD COLUMN tried_asked INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!threadColNames.has('lesson_offered')) {
+      this.db.exec('ALTER TABLE tutor_threads ADD COLUMN lesson_offered INTEGER NOT NULL DEFAULT 0');
     }
   }
 
@@ -952,6 +1005,13 @@ export class SqliteCoachStore implements CoachStore {
         // Keep default if corrupt
       }
     }
+    const rawTarget = Number(merged.dailyTarget);
+    merged.dailyTarget = Number.isFinite(rawTarget)
+      ? Math.max(1, Math.min(6, Math.round(rawTarget)))
+      : DEFAULT_SETTINGS.dailyTarget;
+    if (typeof merged.mondaySummaryTime !== 'string' || !/^\d{2}:\d{2}$/.test(merged.mondaySummaryTime)) {
+      merged.mondaySummaryTime = DEFAULT_SETTINGS.mondaySummaryTime;
+    }
     return merged as unknown as CoachSettings;
   }
 
@@ -1175,5 +1235,363 @@ export class SqliteCoachStore implements CoachStore {
       .prepare('INSERT OR IGNORE INTO telegram_processed_updates (update_id, processed_at) VALUES (?, ?)')
       .run(updateId, nowIso);
     return Number(res.changes) > 0;
+  }
+
+  async getLoginAttempt(key: string): Promise<LoginAttemptRecord | null> {
+    const r = this.db
+      .prepare('SELECT * FROM login_attempts WHERE key = ?')
+      .get(key) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      key: String(r.key),
+      failedCount: Number(r.failed_count ?? 0),
+      firstFailedAt: r.first_failed_at ? String(r.first_failed_at) : null,
+      lockedUntil: r.locked_until ? String(r.locked_until) : null,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async upsertLoginAttempt(record: LoginAttemptRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO login_attempts (key, failed_count, first_failed_at, locked_until, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           failed_count = excluded.failed_count,
+           first_failed_at = excluded.first_failed_at,
+           locked_until = excluded.locked_until,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        record.key,
+        record.failedCount,
+        record.firstFailedAt,
+        record.lockedUntil,
+        record.updatedAt
+      );
+  }
+
+  async deleteLoginAttempt(key: string): Promise<void> {
+    this.db.prepare('DELETE FROM login_attempts WHERE key = ?').run(key);
+  }
+
+  private mapChatRequest(r: Record<string, unknown>): ChatRequestRecord {
+    return {
+      requestId: String(r.request_id),
+      status: String(r.status) as ChatRequestRecord['status'],
+      userMessage: String(r.user_message ?? ''),
+      userMessageId: r.user_message_id ? String(r.user_message_id) : null,
+      changedEntities: parseJsonArray<string>(r.changed_entities),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      agentRole: (r.agent_role === 'tutor' ? 'tutor' : 'main') as AgentRole,
+      problemSlug: r.problem_slug ? String(r.problem_slug) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async getChatRequest(requestId: string): Promise<ChatRequestRecord | null> {
+    const r = this.db
+      .prepare('SELECT * FROM chat_requests WHERE request_id = ?')
+      .get(requestId) as Record<string, unknown> | undefined;
+    return r ? this.mapChatRequest(r) : null;
+  }
+
+  async getLatestChatRequest(): Promise<ChatRequestRecord | null> {
+    const r = this.db
+      .prepare('SELECT * FROM chat_requests ORDER BY created_at DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+    return r ? this.mapChatRequest(r) : null;
+  }
+
+  async upsertChatRequest(record: ChatRequestRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO chat_requests (
+           request_id, status, user_message, user_message_id, changed_entities,
+           error_message, agent_role, problem_slug, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(request_id) DO UPDATE SET
+           status = excluded.status,
+           user_message_id = COALESCE(excluded.user_message_id, chat_requests.user_message_id),
+           changed_entities = excluded.changed_entities,
+           error_message = excluded.error_message,
+           agent_role = excluded.agent_role,
+           problem_slug = excluded.problem_slug,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        record.requestId,
+        record.status,
+        record.userMessage,
+        record.userMessageId,
+        JSON.stringify(record.changedEntities),
+        record.errorMessage,
+        record.agentRole ?? 'main',
+        record.problemSlug ?? null,
+        record.createdAt,
+        record.updatedAt
+      );
+  }
+
+  private mapTutorThread(r: Record<string, unknown>): TutorThread {
+    return {
+      id: String(r.id),
+      problemSlug: String(r.problem_slug),
+      problemTitle: String(r.problem_title),
+      hintsUsed: Number(r.hints_used ?? 0),
+      hintStep: Number(r.hint_step ?? 0),
+      triedAsked: Number(r.tried_asked ?? 0) === 1,
+      lessonOffered: Number(r.lesson_offered ?? 0) === 1,
+      stuckSummary: r.stuck_summary ? String(r.stuck_summary) : null,
+      activeCycle: Number(r.active_cycle ?? 1),
+      revisionFolded: Number(r.revision_folded ?? 0) === 1,
+      lastRevisionId: r.last_revision_id ? String(r.last_revision_id) : null,
+      lastMessageAt: String(r.last_message_at),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      frontendId: r.frontend_id == null ? undefined : Number(r.frontend_id),
+      difficulty: r.difficulty ? (String(r.difficulty) as Difficulty) : undefined,
+      messageCount: r.message_count == null ? undefined : Number(r.message_count),
+      hasFoldedHistory: Number(r.older_count ?? 0) > 0,
+    };
+  }
+
+  async getTutorThread(problemSlug: string): Promise<TutorThread | null> {
+    const r = this.db
+      .prepare(
+        `SELECT t.*,
+                p.frontend_id AS frontend_id,
+                p.difficulty AS difficulty,
+                (SELECT COUNT(*) FROM tutor_messages m WHERE m.thread_id = t.id AND m.cycle = t.active_cycle) AS message_count,
+                (SELECT COUNT(*) FROM tutor_messages m WHERE m.thread_id = t.id AND m.cycle < t.active_cycle) AS older_count
+         FROM tutor_threads t
+         LEFT JOIN problems p ON p.slug = t.problem_slug
+         WHERE t.problem_slug = ?`
+      )
+      .get(problemSlug) as Record<string, unknown> | undefined;
+    return r ? this.mapTutorThread(r) : null;
+  }
+
+  async listTutorThreads(limit = 50): Promise<TutorThread[]> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*,
+                p.frontend_id AS frontend_id,
+                p.difficulty AS difficulty,
+                (SELECT COUNT(*) FROM tutor_messages m WHERE m.thread_id = t.id AND m.cycle = t.active_cycle) AS message_count,
+                (SELECT COUNT(*) FROM tutor_messages m WHERE m.thread_id = t.id AND m.cycle < t.active_cycle) AS older_count
+         FROM tutor_threads t
+         LEFT JOIN problems p ON p.slug = t.problem_slug
+         ORDER BY t.last_message_at DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTutorThread(r));
+  }
+
+  async upsertTutorThread(thread: TutorThread): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO tutor_threads (
+           id, problem_slug, problem_title, hints_used, hint_step, tried_asked, lesson_offered,
+           stuck_summary, active_cycle, revision_folded, last_revision_id,
+           last_message_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(problem_slug) DO UPDATE SET
+           problem_title = excluded.problem_title,
+           hints_used = excluded.hints_used,
+           hint_step = excluded.hint_step,
+           tried_asked = excluded.tried_asked,
+           lesson_offered = excluded.lesson_offered,
+           stuck_summary = excluded.stuck_summary,
+           active_cycle = excluded.active_cycle,
+           revision_folded = excluded.revision_folded,
+           last_revision_id = excluded.last_revision_id,
+           last_message_at = excluded.last_message_at,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        thread.id,
+        thread.problemSlug,
+        thread.problemTitle,
+        thread.hintsUsed,
+        thread.hintStep ?? 0,
+        thread.triedAsked ? 1 : 0,
+        thread.lessonOffered ? 1 : 0,
+        thread.stuckSummary,
+        thread.activeCycle,
+        thread.revisionFolded ? 1 : 0,
+        thread.lastRevisionId,
+        thread.lastMessageAt,
+        thread.createdAt,
+        thread.updatedAt
+      );
+  }
+
+  async listTutorMessages(
+    threadId: string,
+    opts?: { cycle?: number; excludeCycle?: number; limit?: number }
+  ): Promise<ChatMessage[]> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 80)));
+    let rows: Array<Record<string, unknown>>;
+    if (opts?.cycle != null) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM tutor_messages WHERE thread_id = ? AND cycle = ?
+             ORDER BY created_at DESC LIMIT ?
+           ) ORDER BY created_at ASC`
+        )
+        .all(threadId, opts.cycle, safeLimit) as Array<Record<string, unknown>>;
+    } else if (opts?.excludeCycle != null) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM tutor_messages WHERE thread_id = ? AND cycle != ?
+             ORDER BY created_at DESC LIMIT ?
+           ) ORDER BY created_at ASC`
+        )
+        .all(threadId, opts.excludeCycle, safeLimit) as Array<Record<string, unknown>>;
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM tutor_messages WHERE thread_id = ?
+             ORDER BY created_at DESC LIMIT ?
+           ) ORDER BY created_at ASC`
+        )
+        .all(threadId, safeLimit) as Array<Record<string, unknown>>;
+    }
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      role: String(r.role) as ChatMessage['role'],
+      content: String(r.content),
+      toolEvents: parseJsonArray(r.tool_events_json),
+      changedEntities: parseJsonArray<string>(r.changed_entities_json),
+      origin: (r.role === 'user' ? 'user' : 'assistant') as ChatMessage['origin'],
+      mood: r.mood ? (String(r.mood) as ChatMessage['mood']) : null,
+      agentRole: 'tutor' as AgentRole,
+      problemSlug: String(r.problem_slug),
+      cycle: Number(r.cycle ?? 1),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async appendTutorMessage(
+    threadId: string,
+    msg: ChatMessage & { problemSlug: string; cycle: number }
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO tutor_messages (
+           id, thread_id, problem_slug, cycle, role, content,
+           tool_events_json, changed_entities_json, mood, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        msg.id,
+        threadId,
+        msg.problemSlug,
+        msg.cycle,
+        msg.role,
+        msg.content,
+        JSON.stringify(msg.toolEvents),
+        JSON.stringify(msg.changedEntities),
+        msg.mood ?? null,
+        msg.createdAt
+      );
+  }
+
+  async clearTutorMessages(threadId: string, cycle?: number): Promise<void> {
+    if (cycle != null) {
+      this.db
+        .prepare('DELETE FROM tutor_messages WHERE thread_id = ? AND cycle = ?')
+        .run(threadId, cycle);
+    } else {
+      this.db.prepare('DELETE FROM tutor_messages WHERE thread_id = ?').run(threadId);
+    }
+  }
+
+  async getChatRoutingState(channel: ChatChannel): Promise<ChatRoutingState | null> {
+    const r = this.db
+      .prepare('SELECT * FROM chat_routing_state WHERE channel = ?')
+      .get(channel) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      channel: String(r.channel) as ChatChannel,
+      activeAgent: (r.active_agent === 'tutor' ? 'tutor' : 'main') as AgentRole,
+      activeProblemSlug: r.active_problem_slug ? String(r.active_problem_slug) : null,
+      lastProblemSlug: r.last_problem_slug ? String(r.last_problem_slug) : null,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async upsertChatRoutingState(state: ChatRoutingState): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO chat_routing_state (
+           channel, active_agent, active_problem_slug, last_problem_slug, updated_at
+         ) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(channel) DO UPDATE SET
+           active_agent = excluded.active_agent,
+           active_problem_slug = excluded.active_problem_slug,
+           last_problem_slug = excluded.last_problem_slug,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        state.channel,
+        state.activeAgent,
+        state.activeProblemSlug,
+        state.lastProblemSlug,
+        state.updatedAt
+      );
+  }
+
+  async getProblemStatement(slug: string): Promise<ProblemStatementRecord | null> {
+    const r = this.db
+      .prepare('SELECT * FROM problem_statements WHERE slug = ?')
+      .get(slug) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      slug: String(r.slug),
+      statementText: String(r.statement_text ?? ''),
+      examplesText: String(r.examples_text ?? ''),
+      constraintsText: String(r.constraints_text ?? ''),
+      sampleTestCase: String(r.sample_test_case ?? ''),
+      source: r.source === 'user_pasted' ? 'user_pasted' : 'leetcode',
+      fetchedAt: String(r.fetched_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async upsertProblemStatement(record: ProblemStatementRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO problem_statements (
+           slug, statement_text, examples_text, constraints_text,
+           sample_test_case, source, fetched_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           statement_text = excluded.statement_text,
+           examples_text = excluded.examples_text,
+           constraints_text = excluded.constraints_text,
+           sample_test_case = excluded.sample_test_case,
+           source = excluded.source,
+           fetched_at = excluded.fetched_at,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        record.slug,
+        record.statementText,
+        record.examplesText,
+        record.constraintsText,
+        record.sampleTestCase,
+        record.source,
+        record.fetchedAt,
+        record.updatedAt
+      );
   }
 }

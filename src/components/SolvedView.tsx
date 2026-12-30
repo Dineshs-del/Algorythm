@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ExternalLink, RefreshCw, Search, X } from 'lucide-react';
+import { ExternalLink, HelpCircle, RefreshCw, Search, X } from 'lucide-react';
 import { formatDateKeyShort, getIstDateKey } from '../../shared/timezone.ts';
 import type { SolvedOverviewItem, SolvedOverviewResponse, TopicDefinition } from '../../shared/types.ts';
 import { api } from '../lib/api.ts';
@@ -16,6 +16,7 @@ interface SolvedViewProps {
     interrupted: boolean;
   };
   onReimportAll: () => void;
+  onOpenProblemHelp: (slug: string) => void;
   refreshKey: number;
 }
 
@@ -46,6 +47,7 @@ export function SolvedView({
   leetcodeConfigured,
   importState,
   onReimportAll,
+  onOpenProblemHelp,
   refreshKey,
 }: SolvedViewProps) {
   const [data, setData] = useState<SolvedOverviewResponse | null>(null);
@@ -429,6 +431,14 @@ export function SolvedView({
                             )}
                           </div>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpenProblemHelp(item.slug)}
+                          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl bg-[#FCEEE1] px-2.5 py-1 text-xs font-semibold text-[#9A3808] hover:bg-[#F5D8BD]"
+                        >
+                          <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                          Help
+                        </button>
                       </div>
                     </li>
                   );

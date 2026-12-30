@@ -91,6 +91,8 @@ export interface ToolEvent {
   summary: string;
 }
 
+export type AgentRole = 'main' | 'tutor';
+export type ChatChannel = 'web' | 'telegram';
 export type ChatOrigin = 'user' | 'assistant' | 'proactive';
 export type AvatarMood = 'waiting' | 'thinking' | 'solved' | 'nudge';
 
@@ -102,7 +104,77 @@ export interface ChatMessage {
   changedEntities: string[];
   origin?: ChatOrigin;
   mood?: AvatarMood | null;
+  agentRole?: AgentRole;
+  problemSlug?: string | null;
+  cycle?: number;
   createdAt: string;
+}
+
+export interface ProblemStatementRecord {
+  slug: string;
+  statementText: string;
+  examplesText: string;
+  constraintsText: string;
+  sampleTestCase: string;
+  source: 'leetcode' | 'user_pasted';
+  fetchedAt: string;
+  updatedAt: string;
+}
+
+export interface PatternLessonInfo {
+  needed: boolean;
+  patternName: string | null;
+  priorSolvedCount: number;
+}
+
+export interface TutorThread {
+  id: string;
+  problemSlug: string;
+  problemTitle: string;
+  hintsUsed: number;
+  hintStep: number; // 0..5 on the hint ladder
+  triedAsked: boolean; // whether tutor asked "what have you tried?" before hint 1
+  lessonOffered: boolean; // whether the <2-min pattern lesson was offered/shown
+  stuckSummary: string | null;
+  activeCycle: number;
+  revisionFolded: boolean;
+  lastRevisionId: string | null;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+  frontendId?: number | null;
+  difficulty?: Difficulty | null;
+  messageCount?: number;
+  hasFoldedHistory?: boolean;
+}
+
+export interface TutorThreadDetailResponse {
+  thread: TutorThread;
+  messages: ChatMessage[];
+  foldedMessages: ChatMessage[];
+  revisionFolded: boolean;
+  activeCycle: number;
+  statement?: ProblemStatementRecord | null;
+  statementError?: string | null;
+  patternLesson?: PatternLessonInfo | null;
+  hintLadderSteps?: readonly string[];
+}
+
+export interface ChatRoutingState {
+  channel: ChatChannel;
+  activeAgent: AgentRole;
+  activeProblemSlug: string | null;
+  lastProblemSlug: string | null;
+  updatedAt: string;
+}
+
+export interface ChatRoutingInfo {
+  activeAgent: AgentRole;
+  activeProblemSlug: string | null;
+  activeProblemTitle: string | null;
+  lastProblemSlug: string | null;
+  switched?: boolean;
+  handoffNote?: string | null;
 }
 
 export interface PushSubscriptionRecord {
@@ -128,14 +200,16 @@ export interface SyncLogEntry {
 
 export interface CoachSettings {
   topicOrder: string[];
-  dailyTarget: 2 | 3;
+  dailyTarget: number; // 1 to 6, default 2
   morningReminderTime: string; // HH:MM IST
   eveningReminderTime: string; // HH:MM IST
-  sundaySummaryTime: string; // HH:MM IST
+  mondaySummaryTime: string; // HH:MM IST
+  sundaySummaryTime?: string; // legacy key preserved for older DB rows
   timezone: 'Asia/Kolkata';
   importCursorSkip: number;
   importCompleted: boolean;
   authWarning: string | null;
+  publicSyncWarning?: string | null;
   lastCookieWarningNotifiedAt: string | null;
   lastSuccessfulSyncAt: string | null;
   leetcodeUsername: string | null;
@@ -223,6 +297,41 @@ export interface WeeklyReview {
   avoided: string[];
   nextFocus: string;
   summaryText: string;
+  solvedCount?: number;
+  assignedCount?: number;
+  carriedOverCount?: number;
+  previousWeekSolved?: number;
+  previousWeekAssigned?: number;
+  topicsCovered?: string[];
+}
+
+export interface SkipDayStatus {
+  usedThisWeek: boolean;
+  usedOn: string | null;
+  usedToday: boolean;
+}
+
+export interface LoginAttemptRecord {
+  key: string;
+  failedCount: number;
+  firstFailedAt: string | null;
+  lockedUntil: string | null;
+  updatedAt: string;
+}
+
+export type ChatRequestStatus = 'running' | 'done' | 'error' | 'cancelled';
+
+export interface ChatRequestRecord {
+  requestId: string;
+  status: ChatRequestStatus;
+  userMessage: string;
+  userMessageId: string | null;
+  changedEntities: string[];
+  errorMessage: string | null;
+  agentRole?: AgentRole;
+  problemSlug?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TopicCoverageRow {
@@ -346,7 +455,9 @@ export type ToolName =
   | 'use_skip_day'
   | 'search_solved_problems'
   | 'get_topic_coverage'
-  | 'get_unsolved_suggestions';
+  | 'get_unsolved_suggestions'
+  | 'set_daily_target'
+  | 'get_problem_context';
 
 export interface SyncResult {
   ok: boolean;
@@ -364,4 +475,7 @@ export interface SyncResult {
   importCompleted?: boolean;
   replacedCount?: number;
   metadataBackfilledCount?: number;
+  missedWarning?: string | null;
+  usedPublicFallback?: boolean;
+  syncMode?: 'cookie' | 'public';
 }

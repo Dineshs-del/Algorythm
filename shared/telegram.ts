@@ -1,13 +1,17 @@
 import { runCoachAgentTurn, formatAgentError, type StreamEventLike } from './agent-runner.ts';
+import { formatTelegramTutorPrefix, routeIncomingChatMessage } from './agent-router.ts';
 import type { GEMINI_FUNCTION_TOOLS } from './agent-tools.ts';
 import type { CoachStore } from './db-interface.ts';
+import { ensureProblemStatement, type LeetCodeCreds } from './leetcode-core.ts';
 import type { ThinkingLevel } from './llm-provider.ts';
+import { HINT_REQUEST_MARKER } from './tutor-pedagogy.ts';
 import { parseChatMarkdown, type ChatInlineNode } from './markdown.ts';
 import {
   computeProgress,
   ensureDailyPlan,
   ensureWeeklyPlan,
   getVerifiedDifficulty,
+  listBacklogAssignments,
   markProblemHard,
   skipTodayProblems,
   swapAssignedProblem,
@@ -376,14 +380,19 @@ export function formatTodayTelegram(
     importCompleted: boolean;
     importCursorSkip: number;
     profileTotalSolved: number | null;
+    backlogCount?: number;
   }
 ): { text: string; replyMarkup?: TelegramInlineKeyboardMarkup } {
   const active = items.filter((a) => a.status !== 'skipped');
   const solvedCount = active.filter((a) => a.status === 'solved').length;
 
+  const backlogBit =
+    importState?.backlogCount && importState.backlogCount > 0
+      ? ` · ${importState.backlogCount} waiting in backlog`
+      : '';
   const lines: string[] = [
     `<b>Today's practice</b> · ${escapeTelegramHtml(formatDateKeyShort(dateKey))}`,
-    `Focus: <b>${escapeTelegramHtml(topicName)}</b> · ${solvedCount}/${active.length} solved`,
+    `Focus: <b>${escapeTelegramHtml(topicName)}</b> · ${solvedCount}/${active.length} solved${escapeTelegramHtml(backlogBit)}`,
   ];
 
   const rows: TelegramInlineKeyboardButton[][] = [];
@@ -612,6 +621,7 @@ export interface ProcessTelegramUpdateDeps {
   store: CoachStore;
   config: TelegramEnvConfig;
   runSync: () => Promise<SyncResult>;
+  leetcodeCreds?: LeetCodeCreds;
   createAiStream:
     | ((params: {
         input: Array<Record<string, unknown>>;
@@ -677,6 +687,7 @@ export async function processTelegramUpdate(
           settings,
           weekPlan,
         });
+        const backlog = await listBacklogAssignments(deps.store, todayKey, { todayItems: today });
         const formatted = formatTodayTelegram(
           todayKey,
           weekPlan.topicName ?? 'Practice',
@@ -685,6 +696,7 @@ export async function processTelegramUpdate(
             importCompleted: settings.importCompleted,
             importCursorSkip: settings.importCursorSkip,
             profileTotalSolved: settings.profileTotalSolved,
+            backlogCount: backlog.length,
           }
         );
         await editTelegramHtmlMessage(
@@ -718,8 +730,11 @@ export async function processTelegramUpdate(
       '• /today — today\'s problems with LeetCode links & buttons',
       '• /progress — streak, week progress & revisions due',
       '• /sync — sync recent LeetCode submissions',
+      '• /tutor <problem> — switch to the tutor for one problem (or /tutor alone)',
+      '• /hint — get the next hint ladder step for the active tutor problem',
+      '• /main — switch back to Algorythm (main chat)',
       '',
-      'Or just send a normal message for hints, topic changes, or evening check-ins.',
+      'Or use @tutor <problem> / @main, or just message normally for plans, check-ins, or help.',
     ].join('\n');
     await sendTelegramHtmlMessage(botToken, chatId, help);
     return;
@@ -732,10 +747,12 @@ export async function processTelegramUpdate(
       settings,
       weekPlan,
     });
+    const backlog = await listBacklogAssignments(deps.store, todayKey, { todayItems: today });
     const formatted = formatTodayTelegram(todayKey, weekPlan.topicName ?? 'Practice', today, {
       importCompleted: settings.importCompleted,
       importCursorSkip: settings.importCursorSkip,
       profileTotalSolved: settings.profileTotalSolved,
+      backlogCount: backlog.length,
     });
     await sendTelegramHtmlMessage(botToken, chatId, formatted.text, {
       replyMarkup: formatted.replyMarkup,
@@ -764,15 +781,54 @@ export async function processTelegramUpdate(
       result.newlyMarkedSolved.length > 0
         ? `🎉 Newly solved: <b>${result.newlyMarkedSolved.length}</b> (${escapeTelegramHtml(result.newlyMarkedSolved.join(', '))})`
         : 'No new solves since last sync.';
+    const warnPart = result.missedWarning
+      ? `\n\n⚠️ ${escapeTelegramHtml(result.missedWarning)}`
+      : '';
     await sendTelegramHtmlMessage(
       botToken,
       chatId,
-      `<b>Sync done.</b> Checked ${result.fetchedCount} submission(s).\n${solvedPart}`
+      `<b>Sync done.</b> Checked ${result.fetchedCount} submission(s).\n${solvedPart}${warnPart}`
     );
     return;
   }
 
-  // Free-form chat routes through the EXACT SAME agent, tools, memory, and chat_messages table.
+  // /hint maps directly to the active tutor problem's next hint-ladder step.
+  let effectiveRawText = rawText;
+  if (command === '/hint') {
+    const routing = await deps.store.getChatRoutingState('telegram');
+    if (routing?.activeAgent !== 'tutor' || !routing.activeProblemSlug) {
+      await sendTelegramHtmlMessage(
+        botToken,
+        chatId,
+        'Open a problem tutor first with <code>/tutor &lt;problem&gt;</code>, then send /hint.'
+      );
+      return;
+    }
+    effectiveRawText = HINT_REQUEST_MARKER;
+  }
+
+  // Code-based routing for /tutor, @tutor, /main, @main, sticky tutor mode, and problem-help handoffs.
+  const decision = await routeIncomingChatMessage(deps.store, 'telegram', effectiveRawText, todayKey);
+  if (decision.kind === 'direct_reply') {
+    let extraNote = '';
+    if (decision.routing.activeAgent === 'tutor' && decision.routing.activeProblemSlug) {
+      const stmt = await ensureProblemStatement(
+        deps.store,
+        decision.routing.activeProblemSlug,
+        deps.leetcodeCreds
+      );
+      if (!stmt.record) {
+        extraNote = '\n\n(I could not fetch the problem statement from LeetCode—paste it here so I do not guess.)';
+      }
+    }
+    const prefix =
+      decision.routing.activeAgent === 'tutor' && decision.routing.activeProblemTitle
+        ? `**${decision.routing.activeProblemTitle}**\n\n`
+        : '';
+    await sendTelegramMarkdown(botToken, chatId, `${prefix}${decision.text}${extraNote}`);
+    return;
+  }
+
   if (!deps.createAiStream) {
     await sendTelegramHtmlMessage(
       botToken,
@@ -787,13 +843,25 @@ export async function processTelegramUpdate(
     const assistantMsg = await runCoachAgentTurn({
       store: deps.store,
       runSync: deps.runSync,
-      userMessage: rawText,
+      userMessage: decision.message,
       createStream: deps.createAiStream,
       timeoutMs: 25_000,
+      role: decision.role,
+      problemSlug: decision.problemSlug,
+      thread: decision.thread,
+      leetcodeCreds: deps.leetcodeCreds,
       callbacks: {},
     });
 
     let outgoing = assistantMsg.content;
+    if (decision.role === 'tutor' && decision.problemSlug) {
+      const label = formatTelegramTutorPrefix({
+        title: decision.thread?.problemTitle ?? decision.routing.activeProblemTitle ?? decision.problemSlug,
+        slug: decision.problemSlug,
+        frontendId: decision.thread?.frontendId ?? null,
+      });
+      outgoing = `**${label}**\n\n${outgoing}`;
+    }
     if (assistantMsg.changedEntities.length > 0) {
       outgoing += `\n\n**What changed:** ${assistantMsg.changedEntities.join(' · ')}`;
     }

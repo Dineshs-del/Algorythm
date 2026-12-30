@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  HelpCircle,
   MessageSquare,
   RefreshCw,
   RotateCcw,
@@ -34,6 +35,7 @@ interface TodayViewProps {
   onSyncNow: () => Promise<void>;
   syncing: boolean;
   onOpenChat: () => void;
+  onOpenProblemHelp: (slug: string) => void;
   onNavigateSettings: () => void;
 }
 
@@ -64,13 +66,17 @@ export function TodayView({
   onSyncNow,
   syncing,
   onOpenChat,
+  onOpenProblemHelp,
   onNavigateSettings,
 }: TodayViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [skipConfirmMsg, setSkipConfirmMsg] = useState<string | null>(null);
 
   const activeItems = data.today.filter((a) => a.status !== 'skipped');
   const skippedItems = data.today.filter((a) => a.status === 'skipped');
+  const backlogItems = data.backlog ?? [];
+  const skipDayStatus = data.skipDayStatus;
   const pendingCount = activeItems.filter((a) => a.status === 'pending').length;
   const solvedCount = activeItems.filter((a) => a.status === 'solved').length;
 
@@ -100,12 +106,23 @@ export function TodayView({
     }
   };
 
-  const handleSkipAll = async () => {
+  const handleSkipDay = async (force = false) => {
     setBusyId('skip-all');
     setFeedback(null);
+    setSkipConfirmMsg(null);
     try {
-      const res = await api.skipAllToday();
-      setFeedback(`Skipped ${res.skippedCount} remaining problem(s) for today.`);
+      const res = await api.skipAllToday({ recordSkipDay: true, force });
+      if (res.needsConfirm) {
+        setSkipConfirmMsg(
+          res.message || "You already used this week's free skip day. Skip anyway?"
+        );
+        return;
+      }
+      setFeedback(
+        force
+          ? `Skipped ${res.skippedCount} remaining problem(s). Since your weekly skip was already used, today will count as idle.`
+          : `Skip day saved — skipped ${res.skippedCount} remaining problem(s) without hurting your streak.`
+      );
       await onRefresh();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Could not skip today.');
@@ -134,7 +151,7 @@ export function TodayView({
             <button
               type="button"
               disabled={busyId === 'skip-all'}
-              onClick={() => void handleSkipAll()}
+              onClick={() => void handleSkipDay(false)}
               className="inline-flex min-h-[38px] items-center gap-1 rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-2.5 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F7E5D5] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:gap-1.5 sm:px-4 sm:py-2 sm:text-sm"
             >
               <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
@@ -198,6 +215,35 @@ export function TodayView({
         </div>
       </section>
 
+      {/* Inline confirmation if weekly free skip day is already used */}
+      {skipConfirmMsg && (
+        <div
+          role="alertdialog"
+          aria-label="Confirm extra skip day"
+          className="flex flex-col gap-3 rounded-3xl bg-[#FFF2E2] p-4 shadow-[0_8px_24px_-16px_rgba(122,62,24,0.2)] sm:flex-row sm:items-center sm:justify-between"
+        >
+          <p className="text-sm text-[#6E3611]">{skipConfirmMsg}</p>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyId === 'skip-all'}
+              onClick={() => setSkipConfirmMsg(null)}
+              className="min-h-[38px] rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-3.5 py-1.5 text-xs font-medium text-[#3B2112] hover:bg-white"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busyId === 'skip-all'}
+              onClick={() => void handleSkipDay(true)}
+              className="min-h-[38px] rounded-2xl bg-[#991B1B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
+            >
+              Skip anyway
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Expired cookie / blocked request banner */}
       {data.settings.authWarning && (
         <div
@@ -207,8 +253,16 @@ export function TodayView({
           <div className="flex items-start gap-3">
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#A12622]" aria-hidden="true" />
             <div>
-              <p className="text-sm font-semibold text-[#7F1D1D]">LeetCode sync paused</p>
-              <p className="mt-0.5 text-sm text-[#991B1B]">{data.settings.authWarning}</p>
+              <p className="text-sm font-semibold text-[#7F1D1D]">
+                {data.settings.leetcodeUsername
+                  ? 'Full-import cookie expired'
+                  : 'LeetCode sync paused'}
+              </p>
+              <p className="mt-0.5 text-sm text-[#991B1B]">
+                {data.settings.leetcodeUsername
+                  ? `Regular sync keeps working using ${data.settings.leetcodeUsername}. Refresh LEETCODE_SESSION only when you want to re-run full history import.`
+                  : data.settings.authWarning}
+              </p>
             </div>
           </div>
           <button
@@ -222,6 +276,30 @@ export function TodayView({
         </div>
       )}
 
+      {/* Public username sync missed-submissions warning */}
+      {data.settings.publicSyncWarning && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-3xl bg-[#FFF2E2] p-4 shadow-[0_8px_24px_-16px_rgba(122,62,24,0.18)] sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#9A3808]" aria-hidden="true" />
+            <div>
+              <p className="text-sm font-semibold text-[#6E3611]">Some older solves may be missing</p>
+              <p className="mt-0.5 text-sm text-[#6E4327]">{data.settings.publicSyncWarning}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateSettings}
+            className="inline-flex min-h-[40px] items-center gap-1.5 self-start rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-3.5 py-2 text-sm font-medium text-[#3B2112] hover:bg-white sm:self-center whitespace-nowrap shrink-0"
+          >
+            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+            Open settings
+          </button>
+        </div>
+      )}
+
       {feedback && (
         <div
           role="status"
@@ -229,6 +307,16 @@ export function TodayView({
         >
           {feedback}
         </div>
+      )}
+
+      {skipDayStatus?.usedThisWeek && !skipConfirmMsg && (
+        <p className="px-1 text-xs text-[#6E4327]">
+          Weekly free skip used on{' '}
+          <span className="font-medium text-[#3B2112]">
+            {skipDayStatus.usedOn ? formatDateKeyShort(skipDayStatus.usedOn) : 'this week'}
+          </span>
+          {skipDayStatus.usedToday ? ' (today).' : '.'}
+        </p>
       )}
 
       {/* Daily Problem Cards (solved on LeetCode, no in-app editor) */}
@@ -399,41 +487,114 @@ export function TodayView({
                   </a>
                 </div>
 
-                {!isSolved && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#F1DEC9] pt-3 sm:mt-5 sm:pt-4">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void runAction(item.id, 'hard')}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
-                      Too hard
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void runAction(item.id, 'swap')}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
-                      Swap
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void runAction(item.id, 'skip')}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
-                    >
-                      <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
-                      Skip
-                    </button>
-                  </div>
-                )}
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#F1DEC9] pt-3 sm:mt-5 sm:pt-4">
+                  <button
+                    type="button"
+                    onClick={() => onOpenProblemHelp(item.slug)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#FCEEE1] px-3 py-1.5 text-xs font-semibold text-[#9A3808] transition-colors hover:bg-[#F5D8BD] whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
+                  >
+                    <HelpCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                    Help
+                  </button>
+                  {!isSolved && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void runAction(item.id, 'hard')}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                        Too hard
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void runAction(item.id, 'swap')}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                        Swap
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void runAction(item.id, 'skip')}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-3 py-1.5 text-xs font-medium text-[#3B2112] transition-colors hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
+                      >
+                        <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                        Skip
+                      </button>
+                    </>
+                  )}
+                </div>
               </article>
             );
           })}
         </div>
+      )}
+
+      {backlogItems.length > 0 && (
+        <section
+          aria-label="Backlog queue"
+          className="rounded-3xl bg-[#FFF9F4] p-4 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.14)] sm:p-6"
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#3B2112]">
+              Backlog queue ({backlogItems.length})
+            </h3>
+            <span className="text-xs text-[#6E4327]">
+              Waiting so new problems still fit daily
+            </span>
+          </div>
+          <ul className="mt-3 divide-y divide-[#F1DEC9] border-t border-[#F1DEC9]">
+            {backlogItems.map((item) => {
+              const title = item.problem?.title ?? item.slug;
+              const diff = item.problem?.difficulty ?? 'Medium';
+              const leetcodeUrl = `https://leetcode.com/problems/${encodeURIComponent(item.slug)}/`;
+              return (
+                <li
+                  key={item.id}
+                  className="flex items-center justify-between gap-3 py-2.5 text-sm"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-[#3B2112]">
+                      {item.problem?.frontendId != null ? `#${item.problem.frontendId} ` : ''}
+                      {title}
+                    </p>
+                    <p className="mt-0.5 text-xs text-[#6E4327]">
+                      <span className={`font-medium ${difficultyTextClass(diff)}`}>{diff}</span>
+                      <span className="mx-1.5" aria-hidden="true">·</span>
+                      From {formatDateKeyShort(item.dateKey)}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProblemHelp(item.slug)}
+                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl bg-[#FCEEE1] px-2.5 py-1 text-xs font-semibold text-[#9A3808] hover:bg-[#F5D8BD]"
+                    >
+                      <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                      Help
+                    </button>
+                    <a
+                      href={leetcodeUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => {
+                        if (openExternalInTelegram(leetcodeUrl)) e.preventDefault();
+                      }}
+                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl bg-[#F6DEC8] px-3 py-1 text-xs font-medium text-[#3B2112] hover:bg-[#F0CFB1]"
+                    >
+                      Open
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </a>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
 
       {skippedItems.length > 0 && (

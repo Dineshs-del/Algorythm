@@ -38,6 +38,7 @@ export function isProactiveNotificationKey(key: string): boolean {
   return (
     key.startsWith('morning:') ||
     key.startsWith('evening:') ||
+    key.startsWith('monday_summary:') ||
     key.startsWith('sunday_summary:') ||
     key.startsWith('solved:') ||
     key.startsWith('stuck_hint:')
@@ -86,7 +87,9 @@ export function containsLikelySecret(text: string): boolean {
 }
 
 export function evaluateSyncHealth(input: {
-  settings: Pick<CoachSettings, 'authWarning' | 'lastSuccessfulSyncAt'>;
+  settings: Pick<CoachSettings, 'authWarning' | 'lastSuccessfulSyncAt'> & {
+    leetcodeUsername?: string | null;
+  };
   latestSync?: SyncLogEntry | null;
   now?: Date;
   leetcodeConfigured?: boolean;
@@ -94,11 +97,14 @@ export function evaluateSyncHealth(input: {
 }): { stale: boolean; reason: string | null } {
   const now = input.now ?? new Date();
   const staleMs = (input.staleHours ?? SYNC_STALE_HOURS) * 60 * 60 * 1000;
+  const hasUsername = Boolean(input.settings.leetcodeUsername?.trim());
 
-  if (input.leetcodeConfigured === false) {
+  if (input.leetcodeConfigured === false && !hasUsername) {
     return { stale: true, reason: 'LeetCode sync is not configured.' };
   }
-  if (input.settings.authWarning) {
+  // An expired cookie only blocks full import — when a public username is saved and
+  // regular sync has succeeded recently, do NOT pause idle tracking or mark sync stale.
+  if (input.settings.authWarning && !hasUsername) {
     return { stale: true, reason: input.settings.authWarning };
   }
   if (
@@ -139,7 +145,9 @@ export interface ComputeIdleInput {
   now?: Date;
   acceptedTimestamps: string[];
   checkIns: DailyCheckIn[];
-  settings: Pick<CoachSettings, 'authWarning' | 'lastSuccessfulSyncAt'>;
+  settings: Pick<CoachSettings, 'authWarning' | 'lastSuccessfulSyncAt'> & {
+    leetcodeUsername?: string | null;
+  };
   latestSync?: SyncLogEntry | null;
   leetcodeConfigured?: boolean;
   pendingAssignments?: DailyAssignment[];
@@ -494,31 +502,53 @@ export function buildWeeklyReview(input: WeeklyReviewInput): WeeklyReview {
   );
 
   const nameOf = (slug: string) => input.problemsBySlug?.get(slug)?.title ?? slug;
+  const carriedOver = input.weekAssignments.filter(
+    (a) => a.source === 'carry_over' || a.status === 'pending'
+  );
+  const uniqueCarriedNames = Array.from(
+    new Map(carriedOver.map((a) => [a.slug, nameOf(a.slug)])).values()
+  );
+
+  const topicsSet = new Set<string>();
+  for (const a of solved) {
+    const prob = input.problemsBySlug?.get(a.slug);
+    if (prob?.curatedTopic) {
+      topicsSet.add(prob.curatedTopic);
+    } else if (prob?.topicTags && prob.topicTags.length > 0) {
+      topicsSet.add(prob.topicTags[0]);
+    }
+  }
+  if (topicsSet.size === 0 && input.topicName) {
+    topicsSet.add(input.topicName);
+  }
+  const topicsCovered = Array.from(topicsSet).slice(0, 5);
+  const prevActiveCount = (input.prevWeekAssignments ?? []).filter((a) => a.status !== 'skipped').length;
+
+  const deltaLabel =
+    input.prevWeekAssignments !== undefined
+      ? solved.length > prevSolved.length
+        ? `up from ${prevSolved.length}`
+        : solved.length < prevSolved.length
+          ? `down from ${prevSolved.length}`
+          : `same as ${prevSolved.length}`
+      : 'first tracked week';
 
   // --- What improved ---
   const improved: string[] = [];
   if (solved.length > 0) {
-    const delta =
-      input.prevWeekAssignments !== undefined
-        ? solved.length > prevSolved.length
-          ? ` (up from ${prevSolved.length} last week)`
-          : solved.length < prevSolved.length
-            ? ` (down from ${prevSolved.length} last week)`
-            : ` (same as ${prevSolved.length} last week)`
-        : '';
-    improved.push(`Solved ${solved.length}/${activeCount} assigned problems in ${input.topicName}${delta}.`);
+    improved.push(`Solved ${solved.length}/${activeCount} assigned problems in ${input.topicName} (${deltaLabel} the week before).`);
   }
   if (revisionsCompleted.length > 0) {
     improved.push(`Cleared ${revisionsCompleted.length} revision(s).`);
   }
   if (workCheckIns.length > 0) {
-    improved.push(`Logged ${workCheckIns.length} study/project check-in day(s).`);
+    improved.push(`Logged ${workCheckIns.length} study check-in day(s).`);
   }
   if (improved.length === 0) {
     improved.push('No solved problems or work check-ins logged this week yet.');
   }
 
-  // --- What I avoided ---
+  // --- What was avoided / carried over ---
   const avoided: string[] = [];
   const avoidedProblems = Array.from(
     new Map(
@@ -548,23 +578,33 @@ export function buildWeeklyReview(input: WeeklyReviewInput): WeeklyReview {
     avoided.push('Nothing avoided on the plan this week.');
   }
 
-  // --- One focus for next week ---
+  // --- One focus for this week ---
   let nextFocus: string;
   if (overdueRevisions.length > 0) {
-    nextFocus = `Clear your overdue revision on ${nameOf(overdueRevisions[0].slug)} first before piling on new ${input.nextTopicName} problems.`;
+    nextFocus = `Clear your overdue revision on ${nameOf(overdueRevisions[0].slug)} first before adding ${input.nextTopicName} volume.`;
   } else if (pending.length > 0) {
     nextFocus = `Finish ${nameOf(pending[0].slug)} before chasing volume in ${input.nextTopicName}.`;
   } else if (solved.length === 0 && workCheckIns.length === 0) {
-    nextFocus = `Get on the board early in ${input.nextTopicName}: solve one problem or log one honest check-in on Monday.`;
+    nextFocus = `Get on the board early in ${input.nextTopicName}: solve one problem tonight after 6:30 PM IST.`;
   } else {
-    nextFocus = `Start ${input.nextTopicName} with one solid rep and explain its time complexity after solving.`;
+    nextFocus = `Start ${input.nextTopicName} with one solid rep and explain its time complexity.`;
   }
 
+  const carriedLine =
+    uniqueCarriedNames.length > 0
+      ? `${uniqueCarriedNames.length} (${uniqueCarriedNames.slice(0, 3).join(', ')})`
+      : 'None';
+  const compareBit =
+    input.prevWeekAssignments !== undefined
+      ? ` vs ${prevSolved.length}/${prevActiveCount} the week before (${deltaLabel})`
+      : '';
+
+  // Strictly under 8 lines (5 lines total)
   const summaryText = [
-    `Week of ${input.weekStart} (${input.topicName}):`,
-    `Improved: ${improved.join(' ')}`,
-    `Avoided: ${avoided.join(' ')}`,
-    `Focus for next week: ${nextFocus}`,
+    `Monday recap (${input.weekStart}): ${solved.length}/${activeCount} solved${compareBit}.`,
+    `Topics: ${topicsCovered.join(', ')}.`,
+    `Carried over: ${carriedLine}.`,
+    `Focus: ${nextFocus}`,
   ].join('\n');
 
   return {
@@ -573,6 +613,12 @@ export function buildWeeklyReview(input: WeeklyReviewInput): WeeklyReview {
     avoided,
     nextFocus,
     summaryText,
+    solvedCount: solved.length,
+    assignedCount: activeCount,
+    carriedOverCount: uniqueCarriedNames.length,
+    previousWeekSolved: prevSolved.length,
+    previousWeekAssigned: prevActiveCount,
+    topicsCovered,
   };
 }
 
@@ -774,13 +820,14 @@ export function composeProactiveMessage(event: ProactiveEvent): ProactiveMessage
 
     case 'weekly_summary': {
       const nextName = event.nextTopicName || 'next topic';
+      const lines = event.summary.split('\n').filter(Boolean);
       const chatText =
-        event.nextTopicName && !event.summary.includes(event.nextTopicName)
-          ? `${event.summary}\nNext up: ${nextName}.`
-          : event.summary;
+        event.nextTopicName && !event.summary.includes(event.nextTopicName) && lines.length < 7
+          ? `${lines.join('\n')}\nNext up: ${nextName}.`
+          : lines.join('\n');
       return {
-        title: `Week wrapped · Next: ${nextName}`,
-        body: event.summary.split('\n')[0] || event.summary,
+        title: `Monday review · Next: ${nextName}`,
+        body: lines[0] || event.summary,
         chatText,
         mood: 'solved',
         url: '/?screen=progress',

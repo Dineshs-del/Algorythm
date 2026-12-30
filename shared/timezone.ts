@@ -124,7 +124,7 @@ export function isWithinReminderWindow(
  * Builds an IST-scoped deduplication key for a reminder slot.
  */
 export function buildReminderDedupeKey(
-  kind: 'morning' | 'evening' | 'sunday_summary',
+  kind: 'morning' | 'evening' | 'monday_summary',
   dateKey: string
 ): string {
   return `${kind}:${dateKey}`;

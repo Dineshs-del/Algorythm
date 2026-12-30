@@ -5,12 +5,28 @@ import path from 'node:path';
 import express from 'express';
 import { z } from 'zod';
 import { containsLikelySecret } from './shared/algorythm.ts';
-import { createProviderStream } from './shared/llm-provider.ts';
 import {
+  ensureTutorThreadForProblem,
+  routeIncomingChatMessage,
+  syncRevisionFoldingForThread,
+} from './shared/agent-router.ts';
+import { ensureProblemStatement } from './shared/leetcode-core.ts';
+import { createProviderStream } from './shared/llm-provider.ts';
+import { HINT_LADDER_STEPS, checkNeedsPatternLesson } from './shared/tutor-pedagogy.ts';
+import {
+  checkLoginLockout,
+  clearFailedLogins,
+  hashClientIdentifier,
+  recordFailedLogin,
+} from './shared/auth-lockout.ts';
+import {
+  applyDailyTargetChange,
   computeProgress,
   computeSolvedOverview,
   ensureDailyPlan,
   ensureWeeklyPlan,
+  getSkipDayStatus,
+  listBacklogAssignments,
   markProblemHard,
   setWeekTopicAndReplan,
   skipTodayProblems,
@@ -25,7 +41,14 @@ import {
   type TelegramUpdate,
 } from './shared/telegram.ts';
 import { formatIstTimestamp, getIstDateKey, parseHHMM } from './shared/timezone.ts';
-import { getActiveAiProvider, getConfiguredModel, isGeminiConfigured, streamCoachReply } from './server/agent.ts';
+import {
+  getActiveAiProvider,
+  getConfiguredModel,
+  isGeminiConfigured,
+  stopActiveChatRequest,
+  streamCoachReply,
+  streamDirectCoachReply,
+} from './server/agent.ts';
 import {
   getAuthStatus,
   getEnvPassphrase,
@@ -37,6 +60,8 @@ import {
   verifyPassphrase,
 } from './server/auth.ts';
 import {
+  getEnvLeetCodeCreds,
+  isFullImportConfigured,
   isLeetCodeConfigured,
   runFullImportBatch,
   runIncrementalSync,
@@ -101,6 +126,7 @@ async function bootstrap() {
         chatId: process.env.TELEGRAM_CHAT_ID,
       },
       runSync: runManualSync,
+      leetcodeCreds: getEnvLeetCodeCreds(),
       createAiStream: provider.configured
         ? (params) => createProviderStream(provider, params)
         : null,
@@ -150,11 +176,26 @@ async function bootstrap() {
       res.status(400).json({ error: 'Passphrase is required.' });
       return;
     }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipKey = await hashClientIdentifier(clientIp);
+    const lock = await checkLoginLockout(store, ipKey);
+    if (lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSeconds));
+      res.status(429).json({ error: lock.message });
+      return;
+    }
     const valid = await verifyPassphrase(store, parsed.data.passphrase);
     if (!valid) {
+      const nextLock = await recordFailedLogin(store, ipKey);
+      if (nextLock.locked) {
+        res.setHeader('Retry-After', String(nextLock.retryAfterSeconds));
+        res.status(429).json({ error: nextLock.message });
+        return;
+      }
       res.status(401).json({ error: 'Incorrect passphrase.' });
       return;
     }
+    await clearFailedLogins(store, ipKey);
     await issueSession(store, res);
     res.json({ ok: true });
   });
@@ -194,18 +235,22 @@ async function bootstrap() {
 
   api.get('/state/summary', async (_req, res) => {
     const key = getIstDateKey();
-    const [today, progress, settings, syncLogs, topics, subs] = await Promise.all([
+    const [today, progress, settings, syncLogs, topics, subs, skipDayStatus] = await Promise.all([
       ensureDailyPlan(store, key),
       computeProgress(store, key),
       store.getSettings(),
       store.listSyncLogs(10),
       store.listTopics(),
       store.listPushSubscriptions(),
+      getSkipDayStatus(store, key),
     ]);
+    const backlog = await listBacklogAssignments(store, key, { todayItems: today });
 
     res.json({
       dateKey: key,
       today,
+      backlog,
+      skipDayStatus,
       progress,
       settings,
       topics,
@@ -215,7 +260,8 @@ async function bootstrap() {
         geminiConfigured: isGeminiConfigured(),
         geminiModel: getConfiguredModel(),
         aiProvider: getActiveAiProvider().kind,
-        leetcodeConfigured: isLeetCodeConfigured(),
+        leetcodeConfigured: isLeetCodeConfigured(settings.leetcodeUsername),
+        fullImportConfigured: isFullImportConfigured(),
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
         mcpConfigured: Boolean(process.env.MCP_TOKEN?.trim()),
@@ -230,12 +276,22 @@ async function bootstrap() {
 
   api.get('/today', async (_req, res) => {
     const key = getIstDateKey();
-    const [today, weekPlan, settings] = await Promise.all([
+    const [today, weekPlan, settings, skipDayStatus] = await Promise.all([
       ensureDailyPlan(store, key),
       ensureWeeklyPlan(store, key),
       store.getSettings(),
+      getSkipDayStatus(store, key),
     ]);
-    res.json({ dateKey: key, weekPlan, items: today, authWarning: settings.authWarning });
+    const backlog = await listBacklogAssignments(store, key, { todayItems: today });
+    res.json({
+      dateKey: key,
+      weekPlan,
+      items: today,
+      backlog,
+      skipDayStatus,
+      authWarning: settings.authWarning,
+      publicSyncWarning: settings.publicSyncWarning,
+    });
   });
 
   api.post('/today/:id/hard', async (req, res) => {
@@ -269,10 +325,39 @@ async function bootstrap() {
     }
   });
 
-  api.post('/today/skip-all', async (_req, res) => {
+  api.post('/today/skip-all', async (req, res) => {
+    const schema = z.object({
+      recordSkipDay: z.boolean().optional(),
+      force: z.boolean().optional(),
+      reason: z.string().trim().max(240).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    const body = parsed.success ? parsed.data : {};
     const key = getIstDateKey();
+
+    if (body.recordSkipDay) {
+      const skipStatus = await getSkipDayStatus(store, key);
+      if (skipStatus.usedThisWeek && !skipStatus.usedToday && !body.force) {
+        res.status(409).json({
+          needsConfirm: true,
+          usedOn: skipStatus.usedOn,
+          message: `You already used this week's free skip day on ${skipStatus.usedOn}. Skipping again will count as an idle day unless you cancel.`,
+        });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      await store.upsertDailyCheckIn({
+        dateKey: key,
+        kind: 'skip',
+        summary: body.reason || 'Skip day used from Today',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
     const result = await skipTodayProblems(store, key);
-    res.json({ ok: true, skippedCount: result.skippedCount, today: result.today });
+    const skipDayStatus = await getSkipDayStatus(store, key);
+    res.json({ ok: true, skippedCount: result.skippedCount, today: result.today, skipDayStatus });
   });
 
   api.get('/progress', async (_req, res) => {
@@ -319,7 +404,8 @@ async function bootstrap() {
         geminiConfigured: isGeminiConfigured(),
         geminiModel: getConfiguredModel(),
         aiProvider: getActiveAiProvider().kind,
-        leetcodeConfigured: isLeetCodeConfigured(),
+        leetcodeConfigured: isLeetCodeConfigured(settings.leetcodeUsername),
+        fullImportConfigured: isFullImportConfigured(),
         pushConfigured: isPushConfigured(),
         vapidPublicKey: getPublicVapidKey(),
         mcpConfigured: Boolean(process.env.MCP_TOKEN?.trim()),
@@ -335,10 +421,12 @@ async function bootstrap() {
   api.put('/settings', async (req, res) => {
     const schema = z.object({
       topicOrder: z.array(z.string()).min(1).max(20).optional(),
-      dailyTarget: z.union([z.literal(2), z.literal(3)]).optional(),
+      dailyTarget: z.number().int().min(1).max(6).optional(),
       morningReminderTime: z.string().optional(),
       eveningReminderTime: z.string().optional(),
+      mondaySummaryTime: z.string().optional(),
       sundaySummaryTime: z.string().optional(),
+      leetcodeUsername: z.string().trim().max(50).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -354,16 +442,42 @@ async function bootstrap() {
       res.status(400).json({ error: 'Evening reminder must be HH:MM (24-hour IST).' });
       return;
     }
-    if (data.sundaySummaryTime && parseHHMM(data.sundaySummaryTime) === null) {
-      res.status(400).json({ error: 'Sunday summary time must be HH:MM (24-hour IST).' });
+    const summaryTime = data.mondaySummaryTime ?? data.sundaySummaryTime;
+    if (summaryTime && parseHHMM(summaryTime) === null) {
+      res.status(400).json({ error: 'Monday summary time must be HH:MM (24-hour IST).' });
       return;
     }
+    if (data.leetcodeUsername !== undefined && data.leetcodeUsername !== null && data.leetcodeUsername !== '') {
+      if (!/^[A-Za-z0-9_-]+$/.test(data.leetcodeUsername)) {
+        res.status(400).json({ error: 'LeetCode username can only contain letters, numbers, _ and -.' });
+        return;
+      }
+    }
+    const patch: Record<string, unknown> = {};
     if (data.topicOrder) {
       const validSlugs = new Set((await store.listTopics()).map((t) => t.topicSlug));
-      data.topicOrder = data.topicOrder.filter((s) => validSlugs.has(s));
+      patch.topicOrder = data.topicOrder.filter((s) => validSlugs.has(s));
     }
-    const updated = await store.updateSettings(data);
-    res.json({ ok: true, settings: updated });
+    if (data.morningReminderTime !== undefined) patch.morningReminderTime = data.morningReminderTime;
+    if (data.eveningReminderTime !== undefined) patch.eveningReminderTime = data.eveningReminderTime;
+    if (summaryTime !== undefined) patch.mondaySummaryTime = summaryTime;
+    if (data.leetcodeUsername !== undefined) {
+      const normalized = data.leetcodeUsername ? data.leetcodeUsername.trim() : null;
+      patch.leetcodeUsername = normalized || null;
+      patch.publicSyncWarning = null;
+    }
+
+    let updated = await store.updateSettings(patch);
+    let today = undefined;
+    let backlog = undefined;
+    if (data.dailyTarget !== undefined) {
+      const key = getIstDateKey();
+      const targetResult = await applyDailyTargetChange(store, data.dailyTarget, key);
+      updated = await store.getSettings();
+      today = targetResult.today;
+      backlog = await listBacklogAssignments(store, key, { todayItems: today });
+    }
+    res.json({ ok: true, settings: updated, ...(today ? { today, backlog } : {}) });
   });
 
   api.post('/sync', async (_req, res) => {
@@ -424,10 +538,125 @@ async function bootstrap() {
     res.json(result);
   });
 
+  api.get('/tutor/threads', async (_req, res) => {
+    const todayKey = getIstDateKey();
+    const [threads, revisions, todayItems] = await Promise.all([
+      store.listTutorThreads(50),
+      store.listRevisions(),
+      store.listAssignmentsByDate(todayKey),
+    ]);
+    const synced = await Promise.all(
+      threads.map((t) => syncRevisionFoldingForThread(store, t, todayKey, revisions, todayItems))
+    );
+    res.json({ threads: synced });
+  });
+
+  const buildTutorDetailPayload = async (slug: string, markOpen: boolean) => {
+    const todayKey = getIstDateKey();
+    const thread = await ensureTutorThreadForProblem(store, slug, todayKey);
+    if (markOpen) {
+      await store.upsertChatRoutingState({
+        channel: 'web',
+        activeAgent: 'tutor',
+        activeProblemSlug: thread.problemSlug,
+        lastProblemSlug: thread.problemSlug,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    const [messages, foldedMessages, problem, statementRes] = await Promise.all([
+      store.listTutorMessages(thread.id, { cycle: thread.activeCycle, limit: 80 }),
+      thread.revisionFolded
+        ? Promise.resolve([])
+        : store.listTutorMessages(thread.id, { excludeCycle: thread.activeCycle, limit: 80 }),
+      store.getProblem(thread.problemSlug),
+      ensureProblemStatement(store, thread.problemSlug, getEnvLeetCodeCreds()),
+    ]);
+    const patternLesson = await checkNeedsPatternLesson(store, problem, thread.problemSlug);
+    return {
+      thread,
+      messages,
+      foldedMessages,
+      revisionFolded: thread.revisionFolded,
+      activeCycle: thread.activeCycle,
+      statement: statementRes.record,
+      statementError: statementRes.error,
+      patternLesson,
+      hintLadderSteps: HINT_LADDER_STEPS,
+    };
+  };
+
+  api.post('/tutor/threads/open', async (req, res) => {
+    const schema = z.object({ slug: z.string().trim().min(1).max(160) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Problem slug is required.' });
+      return;
+    }
+    res.json(await buildTutorDetailPayload(parsed.data.slug, true));
+  });
+
+  api.get('/tutor/threads/:slug', async (req, res) => {
+    const slug = String(req.params.slug ?? '').trim();
+    if (!slug) {
+      res.status(400).json({ error: 'Problem slug is required.' });
+      return;
+    }
+    res.json(await buildTutorDetailPayload(slug, false));
+  });
+
+  api.post('/tutor/threads/:slug/statement', async (req, res) => {
+    const slug = String(req.params.slug ?? '').trim().toLowerCase();
+    if (!slug) {
+      res.status(400).json({ error: 'Problem slug is required.' });
+      return;
+    }
+    const schema = z.object({
+      statementText: z.string().trim().min(10).max(12_000),
+      examplesText: z.string().trim().max(4_000).optional(),
+      constraintsText: z.string().trim().max(2_000).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please paste the problem statement (at least 10 characters).' });
+      return;
+    }
+    if (
+      containsLikelySecret(parsed.data.statementText) ||
+      (parsed.data.examplesText && containsLikelySecret(parsed.data.examplesText)) ||
+      (parsed.data.constraintsText && containsLikelySecret(parsed.data.constraintsText))
+    ) {
+      res.status(400).json({ error: 'Cannot save text that looks like a password, token, or API key.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const record = {
+      slug,
+      statementText: parsed.data.statementText,
+      examplesText: parsed.data.examplesText ?? '',
+      constraintsText: parsed.data.constraintsText ?? '',
+      sampleTestCase: '',
+      source: 'user_pasted' as const,
+      fetchedAt: now,
+      updatedAt: now,
+    };
+    await store.upsertProblemStatement(record);
+    res.json({ ok: true, statement: record });
+  });
+
   api.get('/chat', async (_req, res) => {
-    const messages = await store.listChatMessages(80);
+    const [messages, latestRequest, routing, tutorThreads] = await Promise.all([
+      store.listChatMessages(80),
+      store.getLatestChatRequest(),
+      store.getChatRoutingState('web'),
+      store.listTutorThreads(30),
+    ]);
+    const activeRequest = latestRequest?.status === 'running' ? latestRequest : null;
     res.json({
       messages,
+      activeRequest,
+      latestRequest,
+      routing,
+      tutorThreads,
       geminiConfigured: isGeminiConfigured(),
       geminiModel: getConfiguredModel(),
       aiProvider: getActiveAiProvider().kind,
@@ -439,22 +668,72 @@ async function bootstrap() {
     res.json({ ok: true });
   });
 
+  api.post('/chat/stop', async (req, res) => {
+    const schema = z.object({ requestId: z.string().min(1).max(128) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'requestId is required.' });
+      return;
+    }
+    const { requestId } = parsed.data;
+    const abortedLocal = stopActiveChatRequest(requestId);
+    const existing = await store.getChatRequest(requestId);
+    if (existing && existing.status === 'running') {
+      await store.upsertChatRequest({
+        ...existing,
+        status: 'cancelled',
+        errorMessage: 'Stopped by user.',
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    res.json({ ok: true, stopped: abortedLocal || Boolean(existing) });
+  });
+
   api.post('/chat', async (req, res) => {
     const schema = z.object({
       message: z.string().min(1).max(4000),
+      requestId: z.string().min(1).max(128).optional(),
       readOnlyRetry: z.boolean().optional(),
       alreadyChanged: z.array(z.string().max(240)).max(20).optional(),
       skipAppendUser: z.boolean().optional(),
+      agentRole: z.enum(['main', 'tutor']).optional(),
+      problemSlug: z.string().trim().max(160).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Message cannot be empty.' });
       return;
     }
-    await streamCoachReply(store, runManualSync, parsed.data.message.trim(), res, {
+    const todayKey = getIstDateKey();
+    const decision = await routeIncomingChatMessage(
+      store,
+      'web',
+      parsed.data.message.trim(),
+      todayKey,
+      parsed.data.agentRole
+        ? { agentRole: parsed.data.agentRole, problemSlug: parsed.data.problemSlug ?? null }
+        : undefined
+    );
+
+    if (decision.kind === 'direct_reply') {
+      streamDirectCoachReply(res, decision.text, {
+        requestId: parsed.data.requestId,
+        routing: decision.routing,
+        thread: decision.thread,
+      });
+      return;
+    }
+
+    await streamCoachReply(store, runManualSync, decision.message, res, {
+      requestId: parsed.data.requestId,
       readOnlyContinuation: Boolean(parsed.data.readOnlyRetry),
       alreadyChanged: parsed.data.alreadyChanged ?? [],
       skipAppendUserMessage: Boolean(parsed.data.skipAppendUser),
+      role: decision.role,
+      problemSlug: decision.problemSlug,
+      thread: decision.thread,
+      routing: decision.routing,
+      leetcodeCreds: getEnvLeetCodeCreds(),
     });
   });
 

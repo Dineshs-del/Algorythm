@@ -1,21 +1,30 @@
 import type {
+  AgentRole,
   ChatMessage,
+  ChatRequestRecord,
+  ChatRoutingInfo,
+  ChatRoutingState,
   CoachSettings,
   DailyAssignment,
   LearnerNote,
   LearnerNoteCategory,
+  ProblemStatementRecord,
   ProgressSummary,
+  SkipDayStatus,
   SolvedOverviewResponse,
   SyncLogEntry,
   SyncResult,
   ToolEvent,
   TopicDefinition,
+  TutorThread,
+  TutorThreadDetailResponse,
 } from '../../shared/types.ts';
 
 export interface AppCapabilities {
   geminiConfigured: boolean;
   geminiModel: string;
   leetcodeConfigured: boolean;
+  fullImportConfigured?: boolean;
   pushConfigured: boolean;
   vapidPublicKey: string | null;
   mcpConfigured: boolean;
@@ -27,6 +36,8 @@ export interface AppCapabilities {
 export interface AppSummaryResponse {
   dateKey: string;
   today: DailyAssignment[];
+  backlog?: DailyAssignment[];
+  skipDayStatus?: SkipDayStatus;
   progress: ProgressSummary;
   settings: CoachSettings;
   topics: TopicDefinition[];
@@ -70,14 +81,18 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let errorBody: Record<string, unknown> | undefined;
     try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) msg = body.error;
+      const body = (await res.json()) as Record<string, unknown>;
+      errorBody = body;
+      if (typeof body.error === 'string' && body.error) msg = body.error;
+      else if (typeof body.message === 'string' && body.message) msg = body.message;
     } catch {
       // keep fallback
     }
-    const err = new Error(msg) as Error & { status?: number };
+    const err = new Error(msg) as Error & { status?: number; body?: Record<string, unknown> };
     err.status = res.status;
+    err.body = errorBody;
     throw err;
   }
   return (await res.json()) as T;
@@ -131,10 +146,50 @@ export const api = {
     apiJson<{ ok: boolean; today: DailyAssignment[] }>(`/api/today/${encodeURIComponent(id)}/skip`, {
       method: 'POST',
     }),
-  skipAllToday: () =>
-    apiJson<{ ok: boolean; skippedCount: number; today: DailyAssignment[] }>('/api/today/skip-all', {
+  skipAllToday: async (opts?: { recordSkipDay?: boolean; force?: boolean; reason?: string }) => {
+    const res = await fetch('/api/today/skip-all', {
       method: 'POST',
-    }),
+      credentials: 'include',
+      headers: buildHeaders(),
+      body: JSON.stringify(opts ?? {}),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      skippedCount?: number;
+      today?: DailyAssignment[];
+      skipDayStatus?: SkipDayStatus;
+      needsConfirm?: boolean;
+      usedOn?: string | null;
+      message?: string;
+      error?: string;
+    };
+    if (res.status === 409 && body.needsConfirm) {
+      return {
+        ok: false,
+        needsConfirm: true,
+        usedOn: body.usedOn ?? null,
+        message: body.message ?? "You already used this week's free skip day.",
+        skippedCount: 0,
+        today: [],
+      };
+    }
+    if (!res.ok) {
+      const err = new Error(body.error || body.message || `Request failed (${res.status})`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
+    return {
+      ok: Boolean(body.ok),
+      skippedCount: body.skippedCount ?? 0,
+      today: body.today ?? [],
+      skipDayStatus: body.skipDayStatus,
+      needsConfirm: false,
+      usedOn: null,
+      message: undefined,
+    };
+  },
 
   setWeekTopic: (topic: string) =>
     apiJson<{ ok: boolean; today: DailyAssignment[] }>('/api/week/topic', {
@@ -143,7 +198,12 @@ export const api = {
     }),
 
   updateSettings: (patch: Partial<CoachSettings>) =>
-    apiJson<{ ok: boolean; settings: CoachSettings }>('/api/settings', {
+    apiJson<{
+      ok: boolean;
+      settings: CoachSettings;
+      today?: DailyAssignment[];
+      backlog?: DailyAssignment[];
+    }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
@@ -176,9 +236,39 @@ export const api = {
     ),
 
   getChat: () =>
-    apiJson<{ messages: ChatMessage[]; geminiConfigured: boolean; geminiModel: string }>(
-      '/api/chat'
+    apiJson<{
+      messages: ChatMessage[];
+      activeRequest?: ChatRequestRecord | null;
+      latestRequest?: ChatRequestRecord | null;
+      routing?: ChatRoutingState | null;
+      tutorThreads?: TutorThread[];
+      geminiConfigured: boolean;
+      geminiModel: string;
+    }>('/api/chat'),
+  listTutorThreads: () => apiJson<{ threads: TutorThread[] }>('/api/tutor/threads'),
+  openTutorThread: (slug: string) =>
+    apiJson<TutorThreadDetailResponse>('/api/tutor/threads/open', {
+      method: 'POST',
+      body: JSON.stringify({ slug }),
+    }),
+  getTutorThread: (slug: string) =>
+    apiJson<TutorThreadDetailResponse>(`/api/tutor/threads/${encodeURIComponent(slug)}`),
+  saveTutorStatement: (
+    slug: string,
+    payload: { statementText: string; examplesText?: string; constraintsText?: string }
+  ) =>
+    apiJson<{ ok: boolean; statement: ProblemStatementRecord }>(
+      `/api/tutor/threads/${encodeURIComponent(slug)}/statement`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     ),
+  stopChat: (requestId: string) =>
+    apiJson<{ ok: boolean; stopped: boolean }>('/api/chat/stop', {
+      method: 'POST',
+      body: JSON.stringify({ requestId }),
+    }),
   clearChat: () => apiJson<{ ok: boolean }>('/api/chat', { method: 'DELETE' }),
 
   listNotes: () => apiJson<{ notes: LearnerNote[] }>('/api/notes'),
@@ -202,19 +292,25 @@ export interface StreamErrorMeta {
 }
 
 export interface StreamCallbacks {
+  onRequestId?: (requestId: string) => void;
+  onRouting?: (routing: ChatRoutingInfo) => void;
+  onThreadUpdated?: (thread: TutorThread) => void;
   onStatus?: (phase: 'thinking' | 'checking' | 'writing') => void;
   onUserSaved?: (message: ChatMessage) => void;
   onDelta?: (text: string) => void;
   onToolStart?: (name: string) => void;
   onToolEnd?: (event: ToolEvent, changedEntity: string | null) => void;
-  onDone?: (message: ChatMessage) => void;
+  onDone?: (message: ChatMessage, routing?: ChatRoutingInfo) => void;
   onError?: (message: string, meta?: StreamErrorMeta) => void;
 }
 
 export interface StreamChatOptions {
+  requestId?: string;
   readOnlyRetry?: boolean;
   alreadyChanged?: string[];
   skipAppendUser?: boolean;
+  agentRole?: AgentRole;
+  problemSlug?: string | null;
 }
 
 export async function streamChatMessage(
@@ -229,11 +325,14 @@ export async function streamChatMessage(
     headers: buildHeaders(),
     body: JSON.stringify({
       message,
+      ...(options?.requestId ? { requestId: options.requestId } : {}),
       ...(options?.readOnlyRetry ? { readOnlyRetry: true } : {}),
       ...(options?.alreadyChanged && options.alreadyChanged.length > 0
         ? { alreadyChanged: options.alreadyChanged }
         : {}),
       ...(options?.skipAppendUser ? { skipAppendUser: true } : {}),
+      ...(options?.agentRole ? { agentRole: options.agentRole } : {}),
+      ...(options?.problemSlug !== undefined ? { problemSlug: options.problemSlug } : {}),
     }),
     signal,
   });
@@ -279,7 +378,15 @@ export async function streamChatMessage(
         if (!dataStr) continue;
         try {
           const payload = JSON.parse(dataStr) as Record<string, unknown>;
-          if (eventType === 'status') {
+          if (typeof payload.requestId === 'string' && payload.requestId) {
+            callbacks.onRequestId?.(payload.requestId);
+          }
+          if (payload.routing && typeof payload.routing === 'object') {
+            callbacks.onRouting?.(payload.routing as ChatRoutingInfo);
+          }
+          if (eventType === 'thread_updated' && payload.thread) {
+            callbacks.onThreadUpdated?.(payload.thread as TutorThread);
+          } else if (eventType === 'status') {
             const phase = String(payload.phase ?? '');
             if (phase === 'thinking' || phase === 'checking' || phase === 'writing') {
               callbacks.onStatus?.(phase);
@@ -296,7 +403,10 @@ export async function streamChatMessage(
               payload.changedEntity ? String(payload.changedEntity) : null
             );
           } else if (eventType === 'done') {
-            callbacks.onDone?.(payload.message as ChatMessage);
+            callbacks.onDone?.(
+              payload.message as ChatMessage,
+              payload.routing as ChatRoutingInfo | undefined
+            );
           } else if (eventType === 'error') {
             callbacks.onError?.(String(payload.message ?? 'Unknown chat error'), {
               timedOut: Boolean(payload.timedOut),

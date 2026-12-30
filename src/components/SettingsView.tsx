@@ -30,10 +30,11 @@ export function SettingsView({
 }: SettingsViewProps) {
   const { settings, topics, capabilities, lastSync } = data;
   const [topicOrder, setTopicOrder] = useState<string[]>(settings.topicOrder);
-  const [dailyTarget, setDailyTarget] = useState<2 | 3>(settings.dailyTarget);
+  const [dailyTarget, setDailyTarget] = useState<number>(settings.dailyTarget);
+  const [leetcodeUsername, setLeetcodeUsername] = useState(settings.leetcodeUsername ?? '');
   const [morningTime, setMorningTime] = useState(settings.morningReminderTime);
   const [eveningTime, setEveningTime] = useState(settings.eveningReminderTime);
-  const [sundayTime, setSundayTime] = useState(settings.sundaySummaryTime);
+  const [mondayTime, setMondayTime] = useState(settings.mondaySummaryTime);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
@@ -99,11 +100,12 @@ export function SettingsView({
       await api.updateSettings({
         topicOrder,
         dailyTarget,
+        leetcodeUsername: leetcodeUsername.trim() || null,
         morningReminderTime: morningTime,
         eveningReminderTime: eveningTime,
-        sundaySummaryTime: sundayTime,
+        mondaySummaryTime: mondayTime,
       });
-      setStatusMsg('Settings saved.');
+      setStatusMsg('Settings saved. Today’s plan updated.');
       await onRefresh();
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Failed to save settings.');
@@ -239,6 +241,27 @@ export function SettingsView({
           )}
         </div>
 
+        <div className="mt-4 max-w-sm">
+          <label htmlFor="leetcode-username" className="block text-sm font-medium text-[#3B2112]">
+            LeetCode username (public sync)
+          </label>
+          <input
+            id="leetcode-username"
+            type="text"
+            value={leetcodeUsername}
+            onChange={(e) => setLeetcodeUsername(e.target.value)}
+            placeholder="e.g. your_handle"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 text-sm text-[#3B2112] placeholder:text-[#A47958]"
+          />
+          <p className="mt-1.5 text-xs text-[#6E4327]">
+            Regular sync checks your latest 20 public submissions with just your username. The{' '}
+            <code className="font-mono">LEETCODE_SESSION</code> cookie is only needed for full history import.
+          </p>
+        </div>
+
         <div className="mt-5 flex flex-wrap gap-2.5">
           <button
             type="button"
@@ -251,12 +274,24 @@ export function SettingsView({
           </button>
           <button
             type="button"
-            disabled={importing}
+            disabled={importing || capabilities.fullImportConfigured === false}
             onClick={() => void handleFullImport()}
             className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-[#F6DEC8] px-4 py-2 text-sm font-medium text-[#3B2112] hover:bg-[#F0CFB1] disabled:opacity-50 whitespace-nowrap"
           >
             <DownloadCloud className="h-4 w-4" aria-hidden="true" />
-            {importing ? 'Importing batch…' : settings.importCursorSkip > 0 ? `Resume import (skip ${settings.importCursorSkip})` : 'Run full import batch'}
+            {importing
+              ? 'Importing batch…'
+              : settings.importCursorSkip > 0
+                ? `Resume import (skip ${settings.importCursorSkip})`
+                : 'Run full import batch'}
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="inline-flex min-h-[42px] items-center rounded-2xl border border-[#E6C7AC] bg-white px-4 py-2 text-sm font-medium text-[#3B2112] hover:bg-[#F7E5D5] disabled:opacity-50 whitespace-nowrap"
+          >
+            {saving ? 'Saving…' : 'Save settings'}
           </button>
         </div>
       </section>
@@ -299,11 +334,14 @@ export function SettingsView({
             <select
               id="daily-target"
               value={dailyTarget}
-              onChange={(e) => setDailyTarget(Number(e.target.value) === 2 ? 2 : 3)}
+              onChange={(e) => setDailyTarget(Math.max(1, Math.min(6, Number(e.target.value) || 2)))}
               className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 text-sm text-[#3B2112]"
             >
-              <option value={2}>2 problems</option>
-              <option value={3}>3 problems</option>
+              {[1, 2, 3, 4, 5, 6].map((n) => (
+                <option key={n} value={n}>
+                  {n === 1 ? '1 problem (alternates new/old)' : `${n} problems`}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -334,14 +372,14 @@ export function SettingsView({
           </div>
 
           <div>
-            <label htmlFor="sunday-time" className="block text-sm font-medium text-[#3B2112]">
-              Sunday summary (IST)
+            <label htmlFor="monday-time" className="block text-sm font-medium text-[#3B2112]">
+              Monday summary (IST)
             </label>
             <input
-              id="sunday-time"
+              id="monday-time"
               type="time"
-              value={sundayTime}
-              onChange={(e) => setSundayTime(e.target.value)}
+              value={mondayTime}
+              onChange={(e) => setMondayTime(e.target.value)}
               className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
             />
           </div>

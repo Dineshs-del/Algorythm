@@ -7,15 +7,20 @@ import {
 import type { SyncResult } from '../shared/types.ts';
 import { sendPushToAll } from './push.ts';
 
-function getEnvCreds() {
+export function getEnvLeetCodeCreds() {
   return {
     session: process.env.LEETCODE_SESSION?.trim() || null,
     csrf: process.env.LEETCODE_CSRF_TOKEN?.trim() || null,
   };
 }
+const getEnvCreds = getEnvLeetCodeCreds;
 
-export function isLeetCodeConfigured(): boolean {
+export function isFullImportConfigured(): boolean {
   return Boolean(process.env.LEETCODE_SESSION?.trim());
+}
+
+export function isLeetCodeConfigured(savedUsername?: string | null): boolean {
+  return isFullImportConfigured() || Boolean(savedUsername?.trim());
 }
 
 async function handleAuthFailure(store: CoachStore, message: string): Promise<void> {
@@ -28,7 +33,9 @@ async function handleAuthFailure(store: CoachStore, message: string): Promise<vo
   if (Date.now() - lastNotified > 12 * 60 * 60 * 1000) {
     await sendPushToAll(store, {
       title: 'LeetCode cookie needs refresh',
-      body: 'Sync paused because LEETCODE_SESSION expired or was blocked. Existing solved data is preserved.',
+      body: settings.leetcodeUsername
+        ? 'Full-import cookie expired. Regular sync continues using your public username.'
+        : 'Sync paused because LEETCODE_SESSION expired or was blocked. Existing solved data is preserved.',
       url: '/?screen=settings',
       tag: 'leetcode-auth-warning',
     });
@@ -52,7 +59,13 @@ export async function runIncrementalSync(
   store: CoachStore,
   mode: 'incremental' | 'manual' = 'incremental'
 ): Promise<SyncResult> {
-  return runIncrementalSyncCore(store, getEnvCreds(), mode, {
-    onAuthFailure: (msg) => handleAuthFailure(store, msg),
-  });
+  const settings = await store.getSettings();
+  return runIncrementalSyncCore(
+    store,
+    { ...getEnvCreds(), username: settings.leetcodeUsername },
+    mode,
+    {
+      onAuthFailure: (msg) => handleAuthFailure(store, msg),
+    }
+  );
 }

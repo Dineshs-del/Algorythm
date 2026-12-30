@@ -123,15 +123,6 @@ export function LoginView({ needsSetup, onAuthenticated }: LoginViewProps) {
                 : 'Unlock'}
           </button>
         </form>
-
-        <div className="mt-5 border-t border-[#F0DCC9] pt-4 text-center">
-          <a
-            href="/?preview=bunny"
-            className="text-sm font-medium text-[#BF490E] hover:underline whitespace-nowrap"
-          >
-            Open 3D Bunny Preview
-          </a>
-        </div>
       </div>
     </div>
   );

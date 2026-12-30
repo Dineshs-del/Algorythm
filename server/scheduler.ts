@@ -127,7 +127,7 @@ async function loadIdleContext(
     checkIns,
     settings,
     latestSync: syncLogs[0] ?? null,
-    leetcodeConfigured: isLeetCodeConfigured(),
+    leetcodeConfigured: isLeetCodeConfigured(settings.leetcodeUsername),
     pendingAssignments,
     weekTopicName: weekTopicName ?? null,
   });
@@ -145,10 +145,10 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
     const settings = await store.getSettings();
     const recentKeys = await store.getRecentNotificationKeys(getIstDayStartIso(todayKey));
 
-    // 1. Every 30 minutes: incremental LeetCode sync (read-only)
+    // 1. Every 30 minutes: incremental LeetCode sync (works with cookie OR saved username)
     let syncResult: SyncResult | null = null;
     const thirtyMinMs = 30 * 60 * 1000;
-    if (isLeetCodeConfigured() && now.getTime() - lastSyncRunMs >= thirtyMinMs) {
+    if (isLeetCodeConfigured(settings.leetcodeUsername) && now.getTime() - lastSyncRunMs >= thirtyMinMs) {
       lastSyncRunMs = now.getTime();
       syncResult = await runIncrementalSync(store, 'incremental');
       await handleSyncProactiveUpdates(store, syncResult, recentKeys, todayKey, now);
@@ -159,8 +159,8 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
 
     const needMorning = isWithinReminderWindow(now, settings.morningReminderTime, 20);
     const needEvening = isWithinReminderWindow(now, settings.eveningReminderTime, 20);
-    const needSunday = isWithinReminderWindow(now, settings.sundaySummaryTime, 20, 0);
-    if (!needMorning && !needEvening && !needSunday) return;
+    const needMondaySummary = isWithinReminderWindow(now, settings.mondaySummaryTime, 20, 1);
+    if (!needMorning && !needEvening && !needMondaySummary) return;
 
     // 2. Morning reminder (default 08:00 IST): Today's problems + idle-tier voice
     if (needMorning && settings.importCompleted) {
@@ -186,7 +186,7 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
     if (needEvening && settings.importCompleted) {
       const key = buildReminderDedupeKey('evening', todayKey);
       if (!recentKeys.includes(key)) {
-        if (isLeetCodeConfigured() && !syncResult) {
+        if (isLeetCodeConfigured(settings.leetcodeUsername) && !syncResult) {
           syncResult = await runIncrementalSync(store, 'incremental');
           await handleSyncProactiveUpdates(store, syncResult, recentKeys, todayKey, now);
         }
@@ -218,9 +218,9 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
       }
     }
 
-    // 4. Sunday evening weekly review (default Sunday 19:00 IST)
-    if (needSunday) {
-      const key = buildReminderDedupeKey('sunday_summary', todayKey);
+    // 4. Monday morning weekly review (default Monday 08:00 IST, summarizes completed previous week)
+    if (needMondaySummary) {
+      const key = buildReminderDedupeKey('monday_summary', todayKey);
       if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
         const [weekPlan, today] = await Promise.all([
           ensureWeeklyPlan(store, todayKey),
@@ -235,7 +235,6 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
         );
         const { summary, nextPlan } = await finalizeWeekAndPlanNext(store, todayKey, {
           settings,
-          weekPlan,
           checkIns,
           idleStatus,
         });
@@ -244,7 +243,7 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
           summary,
           nextTopicName: nextPlan.topicName,
         });
-        await deliverProactive(store, recentKeys, key, 'sunday_summary', msg, nowIso);
+        await deliverProactive(store, recentKeys, key, 'monday_summary', msg, nowIso);
       }
     }
   } finally {

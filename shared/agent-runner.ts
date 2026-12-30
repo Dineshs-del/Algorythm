@@ -4,17 +4,32 @@ import {
   formatLearnerNotesForPrompt,
 } from './algorythm.ts';
 import {
+  ensureTutorThreadForProblem,
+  formatProblemLabel,
+  formatTutorSummariesForMainPrompt,
+} from './agent-router.ts';
+import {
   GEMINI_FUNCTION_TOOLS,
   TOOL_DEFINITIONS,
   executeCoachTool,
+  getToolsForRole,
 } from './agent-tools.ts';
 import type { CoachStore } from './db-interface.ts';
+import { ensureProblemStatement, type LeetCodeCreds } from './leetcode-core.ts';
 import type { ThinkingLevel } from './llm-provider.ts';
 import { ensureDailyPlan, ensureWeeklyPlan } from './planner.ts';
 import { TOPIC_TAG_ALIASES } from './seed.ts';
-import { buildCoachSystemInstruction } from './system-prompt.ts';
+import { buildCoachSystemInstruction, buildTutorSystemInstruction } from './system-prompt.ts';
 import { addDays, formatIstTimestamp, getIstDateKey, getWeekStartIst } from './timezone.ts';
+import {
+  checkNeedsPatternLesson,
+  computeTutorTurnDirective,
+  formatProblemStatementForPrompt,
+  isJavaCodePaste,
+  isPlainFullCodeRequest,
+} from './tutor-pedagogy.ts';
 import type {
+  AgentRole,
   ChatMessage,
   CoachSettings,
   CompactPracticeSummary,
@@ -25,6 +40,7 @@ import type {
   SyncResult,
   ToolEvent,
   TopicDefinition,
+  TutorThread,
 } from './types.ts';
 
 export const MAX_TOOL_ROUNDS = 5;
@@ -188,8 +204,13 @@ export function chooseThinkingLevel(userMessage: string): ThinkingLevel {
     /\b(write|give me|show me|provide)\s+(the\s+)?(code|solution|implementation)\b/.test(text) ||
     /\b(solve\s+(this|it)\s+(in|using|with)|code\s+in\s+(python|java|c\+\+|cpp|javascript|typescript|js|ts|go|rust))\b/.test(text) ||
     /\b(just\s+give\s+me\s+the\s+(code|answer|solution))\b/.test(text);
-  if (wantsFullSolutionOrCode) {
+  if (wantsFullSolutionOrCode || isPlainFullCodeRequest(userMessage)) {
     return 'high';
+  }
+
+  // Java code reviews benefit from medium thinking to trace edge cases & Big-O accurately
+  if (isJavaCodePaste(userMessage)) {
+    return 'medium';
   }
 
   // Requests for detailed explanations, walkthroughs, proofs, or trade-offs
@@ -679,6 +700,12 @@ export interface RunAgentOptions {
   skipAppendUserMessage?: boolean;
   onTiming?: (event: ChatTimingEvent) => void;
   logTimings?: boolean;
+  shouldCancel?: () => Promise<boolean>;
+  role?: AgentRole;
+  problemSlug?: string | null;
+  thread?: TutorThread | null;
+  leetcodeCreds?: LeetCodeCreds;
+  onThreadUpdated?: (thread: TutorThread) => void;
 }
 
 /**
@@ -712,15 +739,35 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
     }
   };
 
+  const role: AgentRole = opts.role === 'tutor' && opts.problemSlug ? 'tutor' : 'main';
+  const lockedProblemSlug = role === 'tutor' ? (opts.problemSlug ?? null) : null;
+  const roleTools = getToolsForRole(role);
+
   let userSaved = skipAppendUserMessage;
   const toolEvents: ToolEvent[] = [];
   const changedEntities: string[] = [...alreadyChanged];
   let mutated = alreadyChanged.length > 0;
   let assistantText = '';
   let roundsCompleted = 0;
+  let activeThread: TutorThread | null = opts.thread ?? null;
+  let savedStuckNoteSummary: string | null = null;
+  let pendingPedagogyUpdate: {
+    nextHintStep: number;
+    nextHintsUsed: number;
+    nextTriedAsked: boolean;
+    nextLessonOffered: boolean;
+  } | null = null;
 
   try {
     callbacks.onStatus?.('thinking');
+
+    const todayKey = getIstDateKey();
+
+    if (role === 'tutor' && lockedProblemSlug) {
+      if (!activeThread || activeThread.problemSlug !== lockedProblemSlug) {
+        activeThread = await ensureTutorThreadForProblem(store, lockedProblemSlug, todayKey);
+      }
+    }
 
     if (!skipAppendUserMessage) {
       const userMsg: ChatMessage = {
@@ -731,9 +778,20 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
         changedEntities: [],
         origin: 'user',
         mood: null,
+        agentRole: role,
+        problemSlug: lockedProblemSlug,
+        cycle: activeThread?.activeCycle,
         createdAt: new Date().toISOString(),
       };
-      await store.appendChatMessage(userMsg);
+      if (role === 'tutor' && activeThread && lockedProblemSlug) {
+        await store.appendTutorMessage(activeThread.id, {
+          ...userMsg,
+          problemSlug: lockedProblemSlug,
+          cycle: activeThread.activeCycle,
+        });
+      } else {
+        await store.appendChatMessage(userMsg);
+      }
       userSaved = true;
       callbacks.onUserSaved?.(userMsg);
     }
@@ -741,62 +799,223 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
     throwIfAborted(signal, didTimeout);
 
     const ctxStart = nowMs();
-    const todayKey = getIstDateKey();
-    const weekStart = getWeekStartIst(todayKey);
-    const lookbackIso = `${addDays(todayKey, -60)}T00:00:00.000Z`;
-
-    // Compact, non-redundant read batch (no full catalog, solved history, or unbounded submission scan).
-    const [
-      history,
-      notes,
-      checkIns,
-      acceptedTs,
-      settings,
-      syncLogs,
-      existingWeekPlan,
-      topics,
-      existingToday,
-      practiceSummary,
-    ] = await Promise.all([
-      store.listChatMessages(24),
-      store.listLearnerNotes(15),
-      store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
-      store.listAcceptedSubmissionTimestamps(lookbackIso),
-      store.getSettings(),
-      store.listSyncLogs(1),
-      store.getWeeklyPlan(weekStart),
-      store.listTopics(),
-      store.listAssignmentsByDate(todayKey),
-      store.getCompactPracticeSummary(),
-    ]);
-
-    const topicNameBySlug = new Map(topics.map((t) => [t.topicSlug, t.name]));
-    let weekPlan = existingWeekPlan
-      ? {
-          ...existingWeekPlan,
-          topicName:
-            existingWeekPlan.topicName ||
-            topicNameBySlug.get(existingWeekPlan.topicSlug) ||
-            existingWeekPlan.topicSlug,
-        }
-      : await ensureWeeklyPlan(store, todayKey, { settings });
-
-    let todayItems: DailyAssignment[] = [];
+    let history: ChatMessage[] = [];
+    let systemInstruction = '';
     let generatedPlan = false;
-    if (existingToday.length > 0) {
-      const todaySlugs = Array.from(new Set(existingToday.map((i) => i.slug)));
-      const todayProblems = todaySlugs.length > 0 ? await store.getProblemsBySlugs(todaySlugs) : [];
-      const probMap = new Map<string, Problem>(todayProblems.map((p) => [p.slug, p]));
-      todayItems = existingToday.map((item) => ({
-        ...item,
-        problem: probMap.get(item.slug),
-      }));
-    } else if (settings.importCompleted) {
-      generatedPlan = true;
-      todayItems = await ensureDailyPlan(store, todayKey, new Date().toISOString(), {
-        skipReconcile: false,
+    let todayItemsCount = 0;
+
+    if (role === 'tutor' && activeThread && lockedProblemSlug) {
+      const [
+        threadMessages,
+        problem,
+        solvedRecord,
+        recentSubs,
+        allRevisions,
+        allNotes,
+        statementRes,
+      ] = await Promise.all([
+        // ONLY load active cycle messages! Folded previous revision cycles stay hidden from the fresh tutor.
+        store.listTutorMessages(activeThread.id, { cycle: activeThread.activeCycle, limit: 24 }),
+        store.getProblem(lockedProblemSlug),
+        store.getSolvedRecord(lockedProblemSlug),
+        store.listRecentSubmissions(lockedProblemSlug, 15),
+        store.listRevisions(),
+        store.listLearnerNotes(30),
+        ensureProblemStatement(store, lockedProblemSlug, opts.leetcodeCreds),
+      ]);
+
+      history = threadMessages;
+      const priorForDirective =
+        !skipAppendUserMessage && threadMessages.length > 0
+          ? threadMessages.slice(0, -1)
+          : threadMessages;
+      const patternLesson = await checkNeedsPatternLesson(store, problem, lockedProblemSlug);
+      const directive = computeTutorTurnDirective({
+        userMessage,
+        thread: activeThread,
+        history: priorForDirective,
+        solvedRecord,
+        patternLesson,
+      });
+      pendingPedagogyUpdate = {
+        nextHintStep: directive.nextHintStep,
+        nextHintsUsed: directive.nextHintsUsed,
+        nextTriedAsked: directive.nextTriedAsked,
+        nextLessonOffered: directive.nextLessonOffered,
+      };
+      const statementBlock = formatProblemStatementForPrompt(statementRes.record);
+
+      const slugLower = lockedProblemSlug.toLowerCase();
+      const titleLower = (problem?.title ?? activeThread.problemTitle).toLowerCase();
+      const problemNotes = allNotes.filter((n) => {
+        const t = (n.topic ?? '').toLowerCase();
+        const c = n.content.toLowerCase();
+        return (
+          t === slugLower ||
+          (titleLower.length >= 3 && (t.includes(titleLower) || c.includes(titleLower))) ||
+          c.includes(slugLower)
+        );
+      });
+      const problemRevs = allRevisions.filter((r) => r.slug === lockedProblemSlug);
+      const label = formatProblemLabel({
+        title: problem?.title ?? activeThread.problemTitle,
+        slug: lockedProblemSlug,
+        frontendId: problem?.frontendId ?? activeThread.frontendId ?? null,
+      });
+
+      const solvedLines: string[] = [];
+      if (solvedRecord) {
+        solvedLines.push(
+          `Status: ${solvedRecord.status} · Failed attempts recorded: ${solvedRecord.failedAttempts}${
+            solvedRecord.lastAcceptedAt ? ` · Last accepted: ${formatIstTimestamp(solvedRecord.lastAcceptedAt)}` : ''
+          }`
+        );
+      } else {
+        solvedLines.push('Status: not solved yet');
+      }
+      if (problemRevs.length > 0) {
+        const revBits = problemRevs.map((r) => `stage ${r.stage} (${r.status}, due ${r.dueDate})`);
+        solvedLines.push(`Revisions: ${revBits.join('; ')}`);
+      }
+
+      const attemptsSummary =
+        recentSubs.length > 0
+          ? `Recent attempts on this problem:\n${recentSubs
+              .slice(0, 8)
+              .map((s) => `- ${s.statusDisplay}${s.lang ? ` (${s.lang})` : ''} on ${formatIstTimestamp(s.submittedAt)}`)
+              .join('\n')}`
+          : 'Recent attempts: none synced yet.';
+
+      const problemNotesSummary =
+        problemNotes.length > 0
+          ? `Saved notes for this problem:\n${problemNotes
+              .slice(0, 8)
+              .map((n) => `- [${n.category}] ${n.content}`)
+              .join('\n')}`
+          : '';
+
+      systemInstruction = buildTutorSystemInstruction({
+        problemLabel: label,
+        problemSlug: lockedProblemSlug,
+        difficulty: problem?.difficulty ?? activeThread.difficulty ?? null,
+        topicTags: problem?.topicTags ?? [],
+        curatedPattern: problem?.curatedPattern ?? null,
+        statementBlock,
+        turnDirective: directive.directiveText,
+        solvedStatusSummary: solvedLines.join('\n'),
+        attemptsSummary,
+        problemNotesSummary,
+        revisionFolded: activeThread.revisionFolded,
+        readOnlyContinuation,
+      });
+    } else {
+      const weekStart = getWeekStartIst(todayKey);
+      const lookbackIso = `${addDays(todayKey, -60)}T00:00:00.000Z`;
+
+      // Compact, non-redundant read batch (no full catalog, solved history, unbounded scan, or tutor transcripts).
+      const [
+        chatHistory,
+        notes,
+        checkIns,
+        acceptedTs,
         settings,
-        weekPlan,
+        syncLogs,
+        existingWeekPlan,
+        topics,
+        existingToday,
+        practiceSummary,
+        tutorThreads,
+      ] = await Promise.all([
+        store.listChatMessages(24),
+        store.listLearnerNotes(15),
+        store.listDailyCheckIns(addDays(todayKey, -60), todayKey),
+        store.listAcceptedSubmissionTimestamps(lookbackIso),
+        store.getSettings(),
+        store.listSyncLogs(1),
+        store.getWeeklyPlan(weekStart),
+        store.listTopics(),
+        store.listAssignmentsByDate(todayKey),
+        store.getCompactPracticeSummary(),
+        store.listTutorThreads(12),
+      ]);
+
+      history = chatHistory;
+      const topicNameBySlug = new Map(topics.map((t) => [t.topicSlug, t.name]));
+      const weekPlan = existingWeekPlan
+        ? {
+            ...existingWeekPlan,
+            topicName:
+              existingWeekPlan.topicName ||
+              topicNameBySlug.get(existingWeekPlan.topicSlug) ||
+              existingWeekPlan.topicSlug,
+          }
+        : await ensureWeeklyPlan(store, todayKey, { settings });
+
+      let todayItems: DailyAssignment[] = [];
+      if (existingToday.length > 0) {
+        const todaySlugs = Array.from(new Set(existingToday.map((i) => i.slug)));
+        const todayProblems = todaySlugs.length > 0 ? await store.getProblemsBySlugs(todaySlugs) : [];
+        const probMap = new Map<string, Problem>(todayProblems.map((p) => [p.slug, p]));
+        todayItems = existingToday.map((item) => ({
+          ...item,
+          problem: probMap.get(item.slug),
+        }));
+      } else if (settings.importCompleted) {
+        generatedPlan = true;
+        todayItems = await ensureDailyPlan(store, todayKey, new Date().toISOString(), {
+          skipReconcile: false,
+          settings,
+          weekPlan,
+        });
+      }
+      todayItemsCount = todayItems.length;
+
+      const patternMemory = formatCompactPatternMemory(practiceSummary);
+      const idleStatus = computeIdleStatus({
+        todayKey,
+        acceptedTimestamps: acceptedTs,
+        checkIns,
+        settings,
+        latestSync: syncLogs[0] ?? null,
+        pendingAssignments: todayItems,
+        weekTopicName: weekPlan.topicName,
+      });
+      const todaySummary = formatTodaySnapshot(
+        todayKey,
+        weekPlan.topicName ?? weekPlan.topicSlug,
+        settings.importCompleted,
+        todayItems
+      );
+      const progressSummary = formatProgressSnapshot(
+        practiceSummary,
+        settings.profileTotalSolved,
+        settings.importCompleted
+      );
+      const syncStatusSummary = formatSyncStatusSnapshot(settings, syncLogs[0] ?? null);
+      const topicCoverageSummary = formatTopicCoverageSnapshot(practiceSummary, topics);
+      const solvedProblemsSummary = formatSolvedProblemsSnapshot(
+        practiceSummary,
+        settings.importCompleted
+      );
+      const attemptedSummary = formatAttemptedSnapshot(practiceSummary);
+      const revisionsSummary = formatActiveRevisionsSnapshot(practiceSummary);
+      const recentCheckInsSummary = formatRecentCheckInsSnapshot(checkIns, todayKey);
+      const tutorThreadSummaries = formatTutorSummariesForMainPrompt(tutorThreads);
+      systemInstruction = buildCoachSystemInstruction({
+        syncStatusSummary,
+        todaySummary,
+        progressSummary,
+        topicCoverageSummary,
+        revisionsSummary,
+        attemptedSummary,
+        solvedProblemsSummary,
+        patternMemory,
+        recentCheckInsSummary,
+        tutorThreadSummaries,
+        learnerNotes: formatLearnerNotesForPrompt(notes),
+        idleStatus: formatIdleStatusForPrompt(idleStatus),
+        readOnlyContinuation,
+        alreadyChanged,
       });
     }
 
@@ -805,7 +1024,7 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       phase: 'context',
       ms: contextMs,
       historyCount: history.length,
-      todayCount: todayItems.length,
+      todayCount: todayItemsCount,
       generatedPlan,
     });
 
@@ -813,52 +1032,6 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       !skipAppendUserMessage && history.length > 0
         ? history.slice(0, -1)
         : history.slice();
-
-    const patternMemory = formatCompactPatternMemory(practiceSummary);
-    const idleStatus = computeIdleStatus({
-      todayKey,
-      acceptedTimestamps: acceptedTs,
-      checkIns,
-      settings,
-      latestSync: syncLogs[0] ?? null,
-      pendingAssignments: todayItems,
-      weekTopicName: weekPlan.topicName,
-    });
-    const todaySummary = formatTodaySnapshot(
-      todayKey,
-      weekPlan.topicName ?? weekPlan.topicSlug,
-      settings.importCompleted,
-      todayItems
-    );
-    const progressSummary = formatProgressSnapshot(
-      practiceSummary,
-      settings.profileTotalSolved,
-      settings.importCompleted
-    );
-    const syncStatusSummary = formatSyncStatusSnapshot(settings, syncLogs[0] ?? null);
-    const topicCoverageSummary = formatTopicCoverageSnapshot(practiceSummary, topics);
-    const solvedProblemsSummary = formatSolvedProblemsSnapshot(
-      practiceSummary,
-      settings.importCompleted
-    );
-    const attemptedSummary = formatAttemptedSnapshot(practiceSummary);
-    const revisionsSummary = formatActiveRevisionsSnapshot(practiceSummary);
-    const recentCheckInsSummary = formatRecentCheckInsSnapshot(checkIns, todayKey);
-    const systemInstruction = buildCoachSystemInstruction({
-      syncStatusSummary,
-      todaySummary,
-      progressSummary,
-      topicCoverageSummary,
-      revisionsSummary,
-      attemptedSummary,
-      solvedProblemsSummary,
-      patternMemory,
-      recentCheckInsSummary,
-      learnerNotes: formatLearnerNotesForPrompt(notes),
-      idleStatus: formatIdleStatusForPrompt(idleStatus),
-      readOnlyContinuation,
-      alreadyChanged,
-    });
 
     let workingInput: Array<Record<string, unknown>> = prior.map((m, i) => ({
       type: m.role === 'user' ? 'user_input' : 'model_output',
@@ -894,6 +1067,9 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       throwIfAborted(signal, didTimeout);
+      if (opts.shouldCancel && (await opts.shouldCancel())) {
+        throw new AgentAbortError('Reply was stopped before it finished.');
+      }
       const roundStart = nowMs();
       let firstTextMs: number | null = null;
       let roundTextChars = 0;
@@ -901,7 +1077,7 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       const stream = await createStream({
         input: workingInput,
         systemInstruction,
-        tools: GEMINI_FUNCTION_TOOLS,
+        tools: roleTools,
         thinkingLevel,
         signal,
         timeoutMs: Math.max(1000, timeoutMs - elapsedMs(turnStart)),
@@ -937,6 +1113,9 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       }
 
       throwIfAborted(signal, didTimeout);
+      if (opts.shouldCancel && (await opts.shouldCancel())) {
+        throw new AgentAbortError('Reply was stopped before it finished.');
+      }
       callbacks.onStatus?.('checking');
 
       // Run contiguous read-only calls in parallel; keep mutating calls strictly sequential in order.
@@ -958,7 +1137,12 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
           const settled = await Promise.all(
             batch.map(async (c) => {
               const t0 = nowMs();
-              const output = await executeCoachTool(c.name, c.arguments, { store, runSync });
+              const output = await executeCoachTool(c.name, c.arguments, {
+                store,
+                runSync,
+                role,
+                lockedProblemSlug,
+              });
               return { c, output, ms: elapsedMs(t0) };
             })
           );
@@ -1026,7 +1210,22 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
               result: JSON.stringify(skippedData),
             };
           } else {
-            const output = await executeCoachTool(call.name, call.arguments, { store, runSync });
+            const output = await executeCoachTool(call.name, call.arguments, {
+              store,
+              runSync,
+              role,
+              lockedProblemSlug,
+            });
+            if (
+              role === 'tutor' &&
+              output.ok &&
+              call.name === 'save_learner_note' &&
+              (call.arguments.category === 'stuck_reason' || call.arguments.category === 'weak_spot') &&
+              typeof call.arguments.content === 'string' &&
+              call.arguments.content.trim()
+            ) {
+              savedStuckNoteSummary = call.arguments.content.trim().slice(0, 140);
+            }
             const ms = elapsedMs(t0);
             const trace: ToolEvent = {
               name: call.name as ToolEvent['name'],
@@ -1087,6 +1286,7 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       callbacks.onDelta?.(assistantText);
     }
 
+    const nowIso = new Date().toISOString();
     const assistantMsg: ChatMessage = {
       id: makeMessageId(),
       role: 'assistant',
@@ -1095,9 +1295,38 @@ export async function runCoachAgentTurn(opts: RunAgentOptions): Promise<ChatMess
       changedEntities,
       origin: 'assistant',
       mood: 'waiting',
-      createdAt: new Date().toISOString(),
+      agentRole: role,
+      problemSlug: lockedProblemSlug,
+      cycle: activeThread?.activeCycle,
+      createdAt: nowIso,
     };
-    await store.appendChatMessage(assistantMsg);
+
+    if (role === 'tutor' && activeThread && lockedProblemSlug) {
+      await store.appendTutorMessage(activeThread.id, {
+        ...assistantMsg,
+        problemSlug: lockedProblemSlug,
+        cycle: activeThread.activeCycle,
+      });
+      const updatedThread: TutorThread = {
+        ...activeThread,
+        hintsUsed: pendingPedagogyUpdate?.nextHintsUsed ?? activeThread.hintsUsed,
+        hintStep: pendingPedagogyUpdate?.nextHintStep ?? activeThread.hintStep ?? 0,
+        triedAsked: pendingPedagogyUpdate?.nextTriedAsked ?? activeThread.triedAsked ?? false,
+        lessonOffered: pendingPedagogyUpdate?.nextLessonOffered ?? activeThread.lessonOffered ?? false,
+        stuckSummary:
+          savedStuckNoteSummary ??
+          activeThread.stuckSummary ??
+          (/\b(stuck|confused|fail|tle|wrong|error)\b/i.test(userMessage)
+            ? userMessage.trim().slice(0, 120)
+            : null),
+        lastMessageAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await store.upsertTutorThread(updatedThread);
+      opts.onThreadUpdated?.(updatedThread);
+    } else {
+      await store.appendChatMessage(assistantMsg);
+    }
     emitTiming({
       phase: 'turn',
       totalMs: elapsedMs(turnStart),

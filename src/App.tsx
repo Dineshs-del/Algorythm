@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import { getIstMinutesOfDay } from '../shared/timezone.ts';
 import type { AvatarMood, DailyAssignment } from '../shared/types.ts';
-import { AlgorythmBunnyPreview } from './components/AlgorythmBunnyPreview.tsx';
 import { BunnyStaticMark } from './components/AlgorythmBunnySlot.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { FloatingBunny, type AppScreen } from './components/FloatingBunny.tsx';
@@ -19,6 +18,7 @@ import { ProgressView } from './components/ProgressView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { SolvedView } from './components/SolvedView.tsx';
 import { TodayView } from './components/TodayView.tsx';
+import { useChatSession } from './hooks/useChatSession.ts';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { api, setSessionToken, type AppSummaryResponse, type AuthStatus } from './lib/api.ts';
 import {
@@ -163,14 +163,7 @@ const NAV_ITEMS: Array<{ id: AppScreen; label: string; icon: typeof CalendarChec
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-function isBunnyPreview(): boolean {
-  return new URLSearchParams(window.location.search).get('preview') === 'bunny';
-}
-
 export default function App() {
-  if (isBunnyPreview()) {
-    return <AlgorythmBunnyPreview />;
-  }
   return <CoachApp />;
 }
 
@@ -441,13 +434,14 @@ function CoachApp() {
     }
   }, [loadSummary]);
 
-  // After login, automatically run resumable full-import batches until complete.
+  // After login, automatically run resumable full-import batches only when LEETCODE_SESSION cookie is configured.
+  const canFullImport = Boolean(summary?.capabilities.fullImportConfigured);
   useEffect(() => {
     if (
       !auth?.authenticated ||
       !summary ||
       summary.settings.importCompleted ||
-      !summary.capabilities.leetcodeConfigured ||
+      !canFullImport ||
       !isOnline ||
       autoImportActiveRef.current ||
       autoImportStoppedByErrorRef.current
@@ -458,7 +452,7 @@ function CoachApp() {
   }, [
     auth?.authenticated,
     summary?.settings.importCompleted,
-    summary?.capabilities.leetcodeConfigured,
+    canFullImport,
     isOnline,
     runFullImportLoop,
   ]);
@@ -508,6 +502,15 @@ function CoachApp() {
     handleSyncNow,
     loadSummary,
   ]);
+
+  const handleChatDataChanged = useCallback(async () => {
+    await loadSummary({ silent: true });
+  }, [loadSummary]);
+
+  const chatSession = useChatSession({
+    enabled: Boolean(auth?.authenticated && summary),
+    onDataChanged: handleChatDataChanged,
+  });
 
   const handleLogout = async () => {
     tgAutoLoginAttemptedRef.current = true;
@@ -609,12 +612,6 @@ function CoachApp() {
               </p>
             </>
           )}
-          <a
-            href="/?preview=bunny"
-            className="mt-2 inline-block text-xs font-medium text-[#BF490E] hover:underline whitespace-nowrap"
-          >
-            3D Bunny Preview
-          </a>
         </div>
       </aside>
 
@@ -679,6 +676,10 @@ function CoachApp() {
                   onSyncNow={() => handleSyncNow()}
                   syncing={syncing}
                   onOpenChat={() => navigate('chat')}
+                  onOpenProblemHelp={(slug) => {
+                    void chatSession.openTutorChat(slug);
+                    navigate('chat');
+                  }}
                   onNavigateSettings={() => navigate('settings')}
                 />
               )}
@@ -687,7 +688,7 @@ function CoachApp() {
                   geminiConfigured={summary.capabilities.geminiConfigured}
                   bunnyAnchorRef={chatBunnyAnchorRef}
                   onMoodChange={setChatMood}
-                  onDataChanged={() => loadSummary()}
+                  session={chatSession}
                 />
               )}
               {screen === 'solved' && (
@@ -698,6 +699,10 @@ function CoachApp() {
                   onReimportAll={() => {
                     autoImportStoppedByErrorRef.current = false;
                     void runFullImportLoop({ resetFirst: true });
+                  }}
+                  onOpenProblemHelp={(slug) => {
+                    void chatSession.openTutorChat(slug);
+                    navigate('chat');
                   }}
                   refreshKey={solvedRefreshKey}
                 />

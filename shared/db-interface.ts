@@ -1,17 +1,23 @@
 import type {
+  ChatChannel,
   ChatMessage,
+  ChatRequestRecord,
+  ChatRoutingState,
   CoachSettings,
   CompactPracticeSummary,
   DailyAssignment,
   DailyCheckIn,
   LearnerNote,
+  LoginAttemptRecord,
   Problem,
+  ProblemStatementRecord,
   PushSubscriptionRecord,
   RevisionItem,
   SolvedRecord,
   SubmissionRecord,
   SyncLogEntry,
   TopicDefinition,
+  TutorThread,
   WeeklyPlan,
 } from './types.ts';
 
@@ -104,4 +110,31 @@ export interface CoachStore {
 
   // Telegram webhook deduplication (atomic claim; returns false if already processed)
   tryClaimTelegramUpdate(updateId: number, nowIso?: string): Promise<boolean>;
+
+  // DB-backed login lockout
+  getLoginAttempt(key: string): Promise<LoginAttemptRecord | null>;
+  upsertLoginAttempt(record: LoginAttemptRecord): Promise<void>;
+  deleteLoginAttempt(key: string): Promise<void>;
+
+  // Persistent chat request tracking (cross-tab & close survival + cancellation)
+  getChatRequest(requestId: string): Promise<ChatRequestRecord | null>;
+  getLatestChatRequest(): Promise<ChatRequestRecord | null>;
+  upsertChatRequest(record: ChatRequestRecord): Promise<void>;
+
+  // Tutor question threads (one per problem) & code-based routing state
+  getTutorThread(problemSlug: string): Promise<TutorThread | null>;
+  listTutorThreads(limit?: number): Promise<TutorThread[]>;
+  upsertTutorThread(thread: TutorThread): Promise<void>;
+  listTutorMessages(
+    threadId: string,
+    opts?: { cycle?: number; excludeCycle?: number; limit?: number }
+  ): Promise<ChatMessage[]>;
+  appendTutorMessage(threadId: string, msg: ChatMessage & { problemSlug: string; cycle: number }): Promise<void>;
+  clearTutorMessages(threadId: string, cycle?: number): Promise<void>;
+  getChatRoutingState(channel: ChatChannel): Promise<ChatRoutingState | null>;
+  upsertChatRoutingState(state: ChatRoutingState): Promise<void>;
+
+  // Cached LeetCode problem statements (or user-pasted fallback)
+  getProblemStatement(slug: string): Promise<ProblemStatementRecord | null>;
+  upsertProblemStatement(record: ProblemStatementRecord): Promise<void>;
 }
