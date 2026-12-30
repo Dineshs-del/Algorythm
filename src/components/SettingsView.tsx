@@ -19,6 +19,7 @@ interface SettingsViewProps {
   onSyncNow: () => Promise<void>;
   syncing: boolean;
   onLogout: () => Promise<void>;
+  onOpenSetup: () => void;
 }
 
 export function SettingsView({
@@ -27,14 +28,22 @@ export function SettingsView({
   onSyncNow,
   syncing,
   onLogout,
+  onOpenSetup,
 }: SettingsViewProps) {
   const { settings, topics, capabilities, lastSync } = data;
   const [topicOrder, setTopicOrder] = useState<string[]>(settings.topicOrder);
   const [dailyTarget, setDailyTarget] = useState<number>(settings.dailyTarget);
   const [leetcodeUsername, setLeetcodeUsername] = useState(settings.leetcodeUsername ?? '');
   const [morningTime, setMorningTime] = useState(settings.morningReminderTime);
+  const [eveningPlanTime, setEveningPlanTime] = useState(settings.eveningPlanTime || '18:30');
   const [eveningTime, setEveningTime] = useState(settings.eveningReminderTime);
+  const [quietStartTime, setQuietStartTime] = useState(settings.quietStartTime || '22:00');
+  const [quietEndTime, setQuietEndTime] = useState(settings.quietEndTime || '07:30');
   const [mondayTime, setMondayTime] = useState(settings.mondaySummaryTime);
+  const [examEnabled, setExamEnabled] = useState(Boolean(settings.examMode?.enabled));
+  const [examStartDate, setExamStartDate] = useState(settings.examMode?.startDate ?? '');
+  const [examEndDate, setExamEndDate] = useState(settings.examMode?.endDate ?? '');
+  const [examLabel, setExamLabel] = useState(settings.examMode?.label ?? '');
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
@@ -102,8 +111,17 @@ export function SettingsView({
         dailyTarget,
         leetcodeUsername: leetcodeUsername.trim() || null,
         morningReminderTime: morningTime,
+        eveningPlanTime,
         eveningReminderTime: eveningTime,
+        quietStartTime,
+        quietEndTime,
         mondaySummaryTime: mondayTime,
+        examMode: {
+          enabled: examEnabled,
+          startDate: examStartDate || null,
+          endDate: examEndDate || null,
+          label: examLabel.trim() || null,
+        },
       });
       setStatusMsg('Settings saved. Today’s plan updated.');
       await onRefresh();
@@ -200,6 +218,13 @@ export function SettingsView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onOpenSetup}
+            className="inline-flex min-h-[42px] items-center rounded-2xl bg-[#FCEEE1] px-4 py-2 text-sm font-semibold text-[#9A3808] hover:bg-[#F5D8BD] whitespace-nowrap shrink-0"
+          >
+            Edit level &amp; setup
+          </button>
           <PWAInstallButton />
           <button
             type="button"
@@ -326,7 +351,7 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div>
             <label htmlFor="daily-target" className="block text-sm font-medium text-[#3B2112]">
               Problems per day
@@ -346,6 +371,58 @@ export function SettingsView({
           </div>
 
           <div>
+            <label htmlFor="evening-plan-time" className="block text-sm font-medium text-[#3B2112]">
+              Evening plan (IST)
+            </label>
+            <input
+              id="evening-plan-time"
+              type="time"
+              value={eveningPlanTime}
+              onChange={(e) => setEveningPlanTime(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="evening-time" className="block text-sm font-medium text-[#3B2112]">
+              Unfinished check (IST)
+            </label>
+            <input
+              id="evening-time"
+              type="time"
+              value={eveningTime}
+              onChange={(e) => setEveningTime(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="quiet-start-time" className="block text-sm font-medium text-[#3B2112]">
+              Quiet hours start (IST)
+            </label>
+            <input
+              id="quiet-start-time"
+              type="time"
+              value={quietStartTime}
+              onChange={(e) => setQuietStartTime(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="quiet-end-time" className="block text-sm font-medium text-[#3B2112]">
+              Quiet hours end (IST)
+            </label>
+            <input
+              id="quiet-end-time"
+              type="time"
+              value={quietEndTime}
+              onChange={(e) => setQuietEndTime(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+
+          <div>
             <label htmlFor="morning-time" className="block text-sm font-medium text-[#3B2112]">
               Morning reminder (IST)
             </label>
@@ -354,19 +431,6 @@ export function SettingsView({
               type="time"
               value={morningTime}
               onChange={(e) => setMorningTime(e.target.value)}
-              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="evening-time" className="block text-sm font-medium text-[#3B2112]">
-              Evening check (IST)
-            </label>
-            <input
-              id="evening-time"
-              type="time"
-              value={eveningTime}
-              onChange={(e) => setEveningTime(e.target.value)}
               className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
             />
           </div>
@@ -383,6 +447,77 @@ export function SettingsView({
               className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
             />
           </div>
+        </div>
+      </section>
+
+      {/* Exam mode */}
+      <section className="rounded-3xl bg-[#FFF9F4] p-6 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#3B2112]">Exam mode</h2>
+            <p className="mt-0.5 text-sm text-[#6E4327]">
+              Pause daily plans, warnings, reminders, and streak loss between two dates.
+            </p>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-medium text-[#3B2112]">
+            <input
+              type="checkbox"
+              checked={examEnabled}
+              onChange={(e) => setExamEnabled(e.target.checked)}
+              className="h-4 w-4 accent-[#BF490E]"
+            />
+            {examEnabled ? 'Enabled' : 'Off'}
+          </label>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div>
+            <label htmlFor="exam-start" className="block text-sm font-medium text-[#3B2112]">
+              Start date
+            </label>
+            <input
+              id="exam-start"
+              type="date"
+              value={examStartDate}
+              onChange={(e) => setExamStartDate(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+          <div>
+            <label htmlFor="exam-end" className="block text-sm font-medium text-[#3B2112]">
+              End date
+            </label>
+            <input
+              id="exam-end"
+              type="date"
+              value={examEndDate}
+              onChange={(e) => setExamEndDate(e.target.value)}
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 font-mono text-sm text-[#3B2112]"
+            />
+          </div>
+          <div>
+            <label htmlFor="exam-label" className="block text-sm font-medium text-[#3B2112]">
+              Label (optional)
+            </label>
+            <input
+              id="exam-label"
+              type="text"
+              value={examLabel}
+              onChange={(e) => setExamLabel(e.target.value)}
+              placeholder="e.g. Semester finals"
+              className="mt-1.5 min-h-[42px] w-full rounded-2xl border border-[#E6C7AC] bg-white px-3.5 py-2 text-sm text-[#3B2112]"
+            />
+          </div>
+        </div>
+        <div className="mt-4 flex justify-end">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="min-h-[40px] rounded-2xl bg-[#BF490E] px-4 py-2 text-sm font-semibold text-white hover:bg-[#A63D0A] disabled:opacity-50"
+          >
+            {saving ? 'Saving…' : 'Save schedule & exam mode'}
+          </button>
         </div>
       </section>
 

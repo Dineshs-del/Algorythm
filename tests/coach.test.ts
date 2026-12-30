@@ -59,6 +59,19 @@ import {
   buildTutorSystemInstruction,
 } from '../shared/system-prompt.ts';
 import {
+  ONBOARDING_QUESTIONS,
+  QUIZ_BANK,
+  buildOnboardingProfile,
+  buildRoadmap,
+  computeTopicMastery,
+  estimateLearnerLevel,
+  generatePatternQuiz,
+  getNextUnmasteredTopicSlug,
+  gradePatternQuiz,
+  isExamModeActive,
+} from '../shared/learning-system.ts';
+import { DEFAULT_TOPICS, SEED_PROBLEMS } from '../shared/seed.ts';
+import {
   LOGIN_MAX_FAILURES_PER_IP,
   checkLoginLockout,
   clearFailedLogins,
@@ -267,8 +280,12 @@ test('Changing week topic replans pending new problems and swap replaces one ite
   const progress = await computeProgress(store, '2026-12-21');
   assert.equal(progress.weekPlan.topicSlug, 'sliding-window');
 
-  const finalized = await finalizeWeekAndPlanNext(store, '2026-12-27');
-  assert.equal(finalized.nextPlan.topicSlug, 'stack'); // follows sliding-window
+  const held = await finalizeWeekAndPlanNext(store, '2026-12-27');
+  assert.equal(held.nextPlan.topicSlug, 'sliding-window'); // held until mastered or overridden
+
+  await store.updateSettings({ masteredTopicOverrides: ['sliding-window'] });
+  const finalized = await finalizeWeekAndPlanNext(store, '2027-01-03');
+  assert.equal(finalized.nextPlan.topicSlug, 'stack'); // follows sliding-window once mastered/overridden
   store.close();
 });
 
@@ -549,6 +566,11 @@ function createCountingD1(): CountingD1 {
     'utf-8'
   );
   sqlite.exec(schema7);
+  const schema8 = fs.readFileSync(
+    path.resolve(process.cwd(), 'migrations', '0008_mastery_ramp_quiz.sql'),
+    'utf-8'
+  );
+  sqlite.exec(schema8);
   let queryCount = 0;
 
   const makeStmt = (sql: string, params: SQLInputValue[] = []) => {
@@ -4809,5 +4831,457 @@ test('SqliteCoachStore applies migration 0007 idempotently on reopen and persist
     }
   }
 });
+
+test('Verified problem catalog has >= 12 free problems, >= 3 Easy per topic, no duplicates', () => {
+  const seenSlugs = new Set<string>();
+  for (const p of SEED_PROBLEMS) {
+    assert.equal(seenSlugs.has(p.slug), false, `Duplicate slug ${p.slug}`);
+    seenSlugs.add(p.slug);
+  }
+  assert.ok(SEED_PROBLEMS.length >= 144, `Expected >= 144 problems, got ${SEED_PROBLEMS.length}`);
+
+  for (const topic of DEFAULT_TOPICS) {
+    const inTopic = SEED_PROBLEMS.filter((p) => p.topicSlug === topic.topicSlug);
+    const easyCount = inTopic.filter((p) => p.difficulty === 'Easy').length;
+    assert.ok(
+      inTopic.length >= 12,
+      `Topic ${topic.topicSlug} has only ${inTopic.length} free problems (need >= 12)`
+    );
+    assert.ok(
+      easyCount >= 3,
+      `Topic ${topic.topicSlug} has only ${easyCount} Easy problems (need >= 3)`
+    );
+  }
+});
+
+function toTestProblems() {
+  return SEED_PROBLEMS.map((p, idx) => ({
+    slug: p.slug,
+    frontendId: p.frontendId,
+    title: p.title,
+    difficulty: p.difficulty,
+    topicTags: p.tags,
+    paidOnly: false,
+    curatedTopic: p.topicSlug,
+    curatedPattern: p.pattern,
+    curatedOrder: idx,
+    validatedAt: '2026-12-30T00:00:00.000Z',
+  }));
+}
+
+function makeSolvedRecord(slug: string, acceptedAt: string) {
+  return {
+    slug,
+    status: 'solved' as const,
+    firstAcceptedAt: acceptedAt,
+    lastAcceptedAt: acceptedAt,
+    failedAttempts: 0,
+    lastFailedAt: null,
+    updatedAt: acceptedAt,
+  };
+}
+
+test('First-run onboarding estimates level from history + 3 questions and supports override', () => {
+  assert.equal(ONBOARDING_QUESTIONS.length, 3);
+  const allCorrect: Record<string, string> = {};
+  const allWrong: Record<string, string> = {};
+  for (const q of ONBOARDING_QUESTIONS) {
+    allCorrect[q.id] = q.correctOptionId;
+    const wrong = q.options.find((o) => o.id !== q.correctOptionId);
+    allWrong[q.id] = wrong?.id ?? 'wrong';
+  }
+  const problems = toTestProblems();
+
+  const beginnerEst = estimateLearnerLevel({
+    javaConfidence: 'beginner',
+    topicConfidence: Object.fromEntries(DEFAULT_TOPICS.map((t) => [t.topicSlug, 'new' as const])),
+    quizAnswers: allWrong,
+    minutesPerEvening: 45,
+    solvedRecords: [],
+    problems,
+    topics: DEFAULT_TOPICS,
+  });
+  assert.equal(beginnerEst.estimatedLevel, 'beginner');
+  assert.equal(beginnerEst.quizScore, 0);
+  assert.equal(beginnerEst.recommendedDailyTarget, 1);
+
+  const solvedMany = problems.slice(0, 60).map((p) => makeSolvedRecord(p.slug, '2026-12-01T10:00:00.000Z'));
+  const { profile, estimate } = buildOnboardingProfile({
+    javaConfidence: 'strong',
+    topicConfidence: Object.fromEntries(DEFAULT_TOPICS.map((t) => [t.topicSlug, 'comfortable' as const])),
+    quizAnswers: allCorrect,
+    minutesPerEvening: 90,
+    placementStart: '2027-09-01',
+    placementEnd: '2028-05-01',
+    levelOverride: 'intermediate',
+    solvedRecords: solvedMany,
+    problems,
+    topics: DEFAULT_TOPICS,
+    nowIso: '2026-12-30T13:00:00.000Z',
+  });
+  assert.equal(estimate.estimatedLevel, 'advanced');
+  assert.equal(estimate.quizScore, 3);
+  assert.equal(estimate.recommendedDailyTarget, 2);
+  assert.equal(profile.estimatedLevel, 'advanced');
+  assert.equal(profile.selectedLevel, 'intermediate');
+});
+
+test('Evening schedule defaults to 18:30 plan / 21:00 check / 22:00-07:30 editable quiet hours', async () => {
+  const store = await makeTestStore();
+  const settings = await store.getSettings();
+  assert.equal(settings.eveningPlanTime, '18:30');
+  assert.equal(settings.eveningReminderTime, '21:00');
+  assert.equal(settings.quietStartTime, '22:00');
+  assert.equal(settings.quietEndTime, '07:30');
+
+  // 22:15 IST = 16:45 UTC -> quiet
+  assert.equal(isQuietHoursIst(new Date('2026-12-30T16:45:00.000Z')), true);
+  // 21:30 IST = 16:00 UTC -> active
+  assert.equal(isQuietHoursIst(new Date('2026-12-30T16:00:00.000Z')), false);
+  // 07:15 IST = 01:45 UTC -> quiet
+  assert.equal(isQuietHoursIst(new Date('2026-12-30T01:45:00.000Z')), true);
+  // 07:30 IST = 02:00 UTC -> active
+  assert.equal(isQuietHoursIst(new Date('2026-12-30T02:00:00.000Z')), false);
+
+  // Editable quiet hours override
+  assert.equal(
+    isQuietHoursIst(new Date('2026-12-30T16:00:00.000Z'), {
+      quietStartTime: '21:00',
+      quietEndTime: '08:00',
+    }),
+    true
+  );
+
+  const msg = composeProactiveMessage({
+    kind: 'evening_plan',
+    topicName: 'Arrays and Hashing',
+    pendingTitles: ['Two Sum', 'Contains Duplicate'],
+  });
+  assert.match(msg.title, /plan|tonight|evening/i);
+  assert.match(msg.body, /Two Sum|Arrays and Hashing/i);
+  store.close();
+});
+
+test('Mastery progression holds topic until clean solve + 7-day follow-up, or manual override', () => {
+  const firstTopic = DEFAULT_TOPICS[0];
+  const problems = toTestProblems();
+  const topicProblemsByPattern = new Map<string, typeof problems>();
+  for (const pat of firstTopic.patterns) {
+    topicProblemsByPattern.set(
+      pat,
+      problems.filter((p) => p.curatedTopic === firstTopic.topicSlug && p.curatedPattern === pat)
+    );
+  }
+
+  // Give 1 clean solve per pattern, no follow-up yet -> NOT mastered
+  const singlePassSolves = firstTopic.patterns
+    .map((pat) => topicProblemsByPattern.get(pat)?.[0])
+    .filter((p): p is (typeof problems)[number] => Boolean(p))
+    .map((p) => makeSolvedRecord(p.slug, '2026-12-01T14:00:00.000Z'));
+
+  const m1 = computeTopicMastery({
+    topics: DEFAULT_TOPICS,
+    problems,
+    solvedRecords: singlePassSolves,
+    activeTopicSlug: firstTopic.topicSlug,
+  });
+  assert.equal(m1[0].isMastered, false);
+  assert.equal(
+    getNextUnmasteredTopicSlug(
+      DEFAULT_TOPICS.map((t) => t.topicSlug),
+      firstTopic.topicSlug,
+      m1
+    ),
+    firstTopic.topicSlug
+  );
+
+  // Override advances immediately to the next topic
+  const mOverride = computeTopicMastery({
+    topics: DEFAULT_TOPICS,
+    problems,
+    solvedRecords: singlePassSolves,
+    overrides: [firstTopic.topicSlug],
+    activeTopicSlug: firstTopic.topicSlug,
+  });
+  assert.equal(mOverride[0].isMastered, true);
+  assert.equal(
+    getNextUnmasteredTopicSlug(
+      DEFAULT_TOPICS.map((t) => t.topicSlug),
+      firstTopic.topicSlug,
+      mOverride
+    ),
+    DEFAULT_TOPICS[1].topicSlug
+  );
+
+  // Add second clean solve 9 days later for every pattern that has >= 2 problems
+  const fullSolves = [...singlePassSolves];
+  for (const pat of firstTopic.patterns) {
+    const second = topicProblemsByPattern.get(pat)?.[1];
+    if (second) {
+      fullSolves.push(makeSolvedRecord(second.slug, '2026-12-10T14:00:00.000Z'));
+    }
+  }
+  const m2 = computeTopicMastery({
+    topics: DEFAULT_TOPICS,
+    problems,
+    solvedRecords: fullSolves,
+    activeTopicSlug: firstTopic.topicSlug,
+  });
+  assert.equal(m2[0].isMastered, true);
+
+  // If a problem used > 1 hint in its tutor thread, it does NOT count as a clean solve
+  const firstPat = firstTopic.patterns[0];
+  const p1 = topicProblemsByPattern.get(firstPat)?.[0];
+  if (p1) {
+    const mHinted = computeTopicMastery({
+      topics: DEFAULT_TOPICS,
+      problems,
+      solvedRecords: fullSolves,
+      tutorThreads: [
+        {
+          id: 'th-1',
+          problemSlug: p1.slug,
+          problemTitle: p1.title,
+          hintsUsed: 2,
+          hintStep: 2,
+          triedAsked: true,
+          lessonOffered: false,
+          stuckSummary: null,
+          activeCycle: 1,
+          revisionFolded: false,
+          lastRevisionId: null,
+          lastMessageAt: '2026-12-01T14:00:00.000Z',
+          createdAt: '2026-12-01T13:00:00.000Z',
+          updatedAt: '2026-12-01T14:00:00.000Z',
+        },
+      ],
+      activeTopicSlug: firstTopic.topicSlug,
+    });
+    const patStatus = mHinted[0].patterns.find((p) => p.pattern === firstPat);
+    assert.notEqual(patStatus?.firstCleanSlug, p1.slug);
+  }
+});
+
+test('Assigned problems include pickReason and Too hard assigns easier warm-up first', async () => {
+  const store = await makeTestStore();
+  await store.updateSettings({ dailyTarget: 2 });
+  const dateKey = '2026-12-30';
+  const assigned = await ensureDailyPlan(store, dateKey);
+  assert.equal(assigned.length, 2);
+  for (const item of assigned) {
+    assert.ok(item.pickReason && item.pickReason.trim().length > 5, `Missing pickReason on ${item.slug}`);
+  }
+
+  // Pick a Medium problem that has an Easy problem in the same curated pattern
+  const allProblems = await store.listProblems();
+  const medWithEasier = allProblems.find(
+    (p) =>
+      p.difficulty === 'Medium' &&
+      !p.paidOnly &&
+      p.curatedPattern &&
+      allProblems.some(
+        (other) =>
+          other.slug !== p.slug &&
+          other.difficulty === 'Easy' &&
+          !other.paidOnly &&
+          other.curatedPattern === p.curatedPattern
+      )
+  );
+  assert.ok(medWithEasier, 'Need a Medium problem with an Easy sibling in the same pattern');
+
+  await ensureWeeklyPlan(store, dateKey);
+  await store.upsertAssignment({
+    id: 'test-hard-med',
+    dateKey,
+    slug: medWithEasier.slug,
+    source: 'new',
+    status: 'pending',
+    carryOverFrom: null,
+    revisionId: null,
+    revisionStage: null,
+    scheduledAt: '2026-12-30T13:00:00.000Z',
+    completedAt: null,
+    position: 99,
+    notes: null,
+    pickReason: 'Current pattern practice',
+    rampForSlug: null,
+  });
+
+  const hardResult = await markProblemHard(store, 'test-hard-med', dateKey);
+  assert.equal(hardResult.slug, medWithEasier.slug);
+  assert.ok(hardResult.revision, 'Should schedule spaced revision for the hard problem');
+  assert.ok(hardResult.rampUpAssignment, 'Should assign an easier warm-up problem');
+  assert.equal(hardResult.rampUpAssignment.rampForSlug, medWithEasier.slug);
+  assert.equal(hardResult.rampUpAssignment.problem?.difficulty, 'Easy');
+  assert.match(hardResult.rampUpAssignment.pickReason ?? '', /warm-up|easier/i);
+  store.close();
+});
+
+test('Roadmap spans 4 phases, excludes exam days, and recalculates when behind', async () => {
+  const store = await makeTestStore();
+  const settings = await store.getSettings();
+  const topics = await store.listTopics();
+  const problems = await store.listProblems();
+  const mastery = computeTopicMastery({ topics, problems, solvedRecords: [] });
+
+  const behind = buildRoadmap({
+    todayKey: '2026-12-30',
+    settings: {
+      ...settings,
+      dailyTarget: 1,
+      onboardingProfile: {
+        javaConfidence: 'comfortable',
+        topicConfidence: {},
+        minutesPerEvening: 45,
+        placementStart: '2027-02-15',
+        placementEnd: '2027-04-01',
+        estimatedLevel: 'beginner',
+        selectedLevel: 'beginner',
+        quizScore: 1,
+        completedAt: '2026-12-30T12:00:00.000Z',
+      },
+      examMode: {
+        enabled: true,
+        startDate: '2027-01-10',
+        endDate: '2027-01-19',
+        label: 'Sem exams',
+      },
+    },
+    topics,
+    problems,
+    solvedRecords: [],
+    masteryStatuses: mastery,
+  });
+
+  assert.equal(behind.phases.length, 4);
+  assert.deepEqual(
+    behind.phases.map((p) => p.id),
+    ['foundation', 'patterns', 'mixed', 'mock_interviews']
+  );
+  assert.equal(behind.examDaysPaused, 10);
+  assert.equal(behind.paceStatus, 'behind');
+  assert.equal(behind.recalculated, true);
+  assert.ok(behind.recommendedDailyTarget > 1);
+  store.close();
+});
+
+test('Exam mode pauses daily plans, idle warnings, and streak loss', async () => {
+  const store = await makeTestStore();
+  await store.updateSettings({
+    examMode: {
+      enabled: true,
+      startDate: '2026-12-28',
+      endDate: '2027-01-05',
+      label: 'Finals',
+    },
+  });
+  const settings = await store.getSettings();
+  assert.equal(isExamModeActive(settings, '2026-12-30'), true);
+  assert.equal(isExamModeActive(settings, '2027-01-06'), false);
+
+  // No daily plan built during exam pause
+  const pausedPlan = await ensureDailyPlan(store, '2026-12-30');
+  assert.equal(pausedPlan.length, 0);
+
+  // Idle status reports paused and normal tier
+  const idle = computeIdleStatus({
+    todayKey: '2026-12-30',
+    acceptedTimestamps: ['2026-12-27T14:00:00.000Z'],
+    checkIns: [],
+    settings,
+  });
+  assert.equal(idle.examModePaused, true);
+  assert.equal(idle.tier, 'normal');
+  assert.equal(idle.idleDays, 0);
+
+  // Streak preserved across exam pause dates (solved on Dec 27, checked on Dec 30)
+  await store.upsertSolvedRecord(makeSolvedRecord('two-sum', '2026-12-27T14:00:00.000Z'));
+  const progress = await computeProgress(store, '2026-12-30');
+  assert.equal(progress.streakDays, 1);
+  store.close();
+});
+
+test('Pattern quiz generates 5 questions, grades out of 5, and persists history on D1 and SQLite', async () => {
+  assert.ok(QUIZ_BANK.length >= 10);
+  const quiz = generatePatternQuiz('seed-abc', 5);
+  assert.equal(quiz.length, 5);
+  for (const q of quiz) {
+    assert.equal(q.options.length, 4);
+    assert.ok(q.options.includes(q.correctPattern));
+    assert.equal(
+      q.clue.toLowerCase().includes(q.correctPattern.toLowerCase()),
+      false,
+      `Quiz clue leaks answer "${q.correctPattern}": ${q.clue}`
+    );
+  }
+
+  const answers: Record<string, string> = {};
+  quiz.forEach((q, idx) => {
+    answers[q.id] = idx < 4 ? q.correctPattern : (q.options.find((o) => o !== q.correctPattern) ?? '');
+  });
+  const graded = gradePatternQuiz(quiz, answers);
+  assert.equal(graded.score, 4);
+  assert.equal(graded.total, 5);
+
+  // Check D1 store persistence with migration 0008
+  const db = createCountingD1();
+  const d1Store = new D1CoachStore(db);
+  await d1Store.ensureSeeded();
+  await d1Store.insertQuizSession({
+    id: 'qz-d1-1',
+    score: graded.score,
+    total: graded.total,
+    results: graded.results,
+    completedAt: '2026-12-30T15:00:00.000Z',
+  });
+  const sessions = await d1Store.listQuizSessions(5);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].score, 4);
+  assert.equal(sessions[0].total, 5);
+  db.close();
+});
+
+test('SqliteCoachStore applies migration 0008 idempotently on reopen and persists mastery & quiz', async () => {
+  const tmpFile = path.resolve(process.cwd(), `.tmp-reopen-0008-${Date.now()}.sqlite`);
+  try {
+    const s1 = new SqliteCoachStore(tmpFile);
+    await s1.ensureSeeded();
+    await s1.upsertPatternMastery({
+      topicSlug: 'arrays-and-hashing',
+      pattern: 'Hash Map',
+      firstCleanSlug: 'two-sum',
+      firstCleanSolvedAt: '2026-12-01T14:00:00.000Z',
+      followupCleanSlug: 'group-anagrams',
+      followupCleanSolvedAt: '2026-12-10T14:00:00.000Z',
+      masteredOverride: false,
+      updatedAt: '2026-12-10T14:00:00.000Z',
+    });
+    await s1.insertQuizSession({
+      id: 'qz-sq-1',
+      score: 5,
+      total: 5,
+      results: [],
+      completedAt: '2026-12-30T15:00:00.000Z',
+    });
+    s1.close();
+
+    const s2 = new SqliteCoachStore(tmpFile);
+    await s2.ensureSeeded();
+    const mastery = await s2.listPatternMastery();
+    assert.equal(mastery.length, 1);
+    assert.equal(mastery[0].pattern, 'Hash Map');
+    assert.equal(mastery[0].followupCleanSlug, 'group-anagrams');
+    const history = await s2.listQuizSessions(5);
+    assert.equal(history.length, 1);
+    assert.equal(history[0].score, 5);
+    s2.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      const f = `${tmpFile}${suffix}`;
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+  }
+});
+
 
 

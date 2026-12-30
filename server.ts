@@ -20,6 +20,16 @@ import {
   recordFailedLogin,
 } from './shared/auth-lockout.ts';
 import {
+  buildOnboardingProfile,
+  buildRoadmap,
+  computeTopicMastery,
+  generatePatternQuiz,
+  getNextUnmasteredTopicSlug,
+  gradePatternQuiz,
+  isExamModeActive,
+  normalizeExamModeRange,
+} from './shared/learning-system.ts';
+import {
   applyDailyTargetChange,
   computeProgress,
   computeSolvedOverview,
@@ -235,7 +245,7 @@ async function bootstrap() {
 
   api.get('/state/summary', async (_req, res) => {
     const key = getIstDateKey();
-    const [today, progress, settings, syncLogs, topics, subs, skipDayStatus] = await Promise.all([
+    const [today, progress, settings, syncLogs, topics, subs, skipDayStatus, problems, solvedList, tutorThreads, masteryRecords] = await Promise.all([
       ensureDailyPlan(store, key),
       computeProgress(store, key),
       store.getSettings(),
@@ -243,14 +253,38 @@ async function bootstrap() {
       store.listTopics(),
       store.listPushSubscriptions(),
       getSkipDayStatus(store, key),
+      store.listProblems(),
+      store.listSolvedRecords(),
+      store.listTutorThreads(),
+      store.listPatternMastery(),
     ]);
     const backlog = await listBacklogAssignments(store, key, { todayItems: today });
+    const topicMastery = computeTopicMastery({
+      topics,
+      problems,
+      solvedRecords: solvedList,
+      tutorThreads,
+      masteryRecords,
+      overrides: settings.masteredTopicOverrides ?? [],
+      activeTopicSlug: progress.weekPlan.topicSlug,
+    });
+    const roadmap = buildRoadmap({
+      todayKey: key,
+      settings,
+      topics,
+      problems,
+      solvedRecords: solvedList,
+      masteryStatuses: topicMastery,
+    });
 
     res.json({
       dateKey: key,
       today,
       backlog,
       skipDayStatus,
+      examModeActive: isExamModeActive(settings, key),
+      topicMastery,
+      roadmap,
       progress,
       settings,
       topics,
@@ -299,7 +333,12 @@ async function bootstrap() {
       const key = getIstDateKey();
       const result = await markProblemHard(store, String(req.params.id), key);
       const today = await ensureDailyPlan(store, key);
-      res.json({ ok: true, revision: result.revision, today });
+      res.json({
+        ok: true,
+        revision: result.revision,
+        rampUpAssignment: result.rampUpAssignment,
+        today,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -419,14 +458,27 @@ async function bootstrap() {
   });
 
   api.put('/settings', async (req, res) => {
+    const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
     const schema = z.object({
       topicOrder: z.array(z.string()).min(1).max(20).optional(),
       dailyTarget: z.number().int().min(1).max(6).optional(),
       morningReminderTime: z.string().optional(),
+      eveningPlanTime: z.string().optional(),
       eveningReminderTime: z.string().optional(),
+      quietStartTime: z.string().optional(),
+      quietEndTime: z.string().optional(),
       mondaySummaryTime: z.string().optional(),
       sundaySummaryTime: z.string().optional(),
       leetcodeUsername: z.string().trim().max(50).nullable().optional(),
+      masteredTopicOverrides: z.array(z.string()).max(30).optional(),
+      examMode: z
+        .object({
+          enabled: z.boolean(),
+          startDate: isoDateSchema.nullable(),
+          endDate: isoDateSchema.nullable(),
+          label: z.string().trim().max(80).nullable().optional(),
+        })
+        .optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -434,18 +486,19 @@ async function bootstrap() {
       return;
     }
     const data = parsed.data;
-    if (data.morningReminderTime && parseHHMM(data.morningReminderTime) === null) {
-      res.status(400).json({ error: 'Morning reminder must be HH:MM (24-hour IST).' });
-      return;
-    }
-    if (data.eveningReminderTime && parseHHMM(data.eveningReminderTime) === null) {
-      res.status(400).json({ error: 'Evening reminder must be HH:MM (24-hour IST).' });
-      return;
-    }
-    const summaryTime = data.mondaySummaryTime ?? data.sundaySummaryTime;
-    if (summaryTime && parseHHMM(summaryTime) === null) {
-      res.status(400).json({ error: 'Monday summary time must be HH:MM (24-hour IST).' });
-      return;
+    const timeFields: Array<[string | undefined, string]> = [
+      [data.morningReminderTime, 'Morning reminder'],
+      [data.eveningPlanTime, 'Evening plan time'],
+      [data.eveningReminderTime, 'Evening check time'],
+      [data.quietStartTime, 'Quiet hours start'],
+      [data.quietEndTime, 'Quiet hours end'],
+      [data.mondaySummaryTime ?? data.sundaySummaryTime, 'Monday summary time'],
+    ];
+    for (const [val, label] of timeFields) {
+      if (val && parseHHMM(val) === null) {
+        res.status(400).json({ error: `${label} must be HH:MM (24-hour IST).` });
+        return;
+      }
     }
     if (data.leetcodeUsername !== undefined && data.leetcodeUsername !== null && data.leetcodeUsername !== '') {
       if (!/^[A-Za-z0-9_-]+$/.test(data.leetcodeUsername)) {
@@ -454,13 +507,33 @@ async function bootstrap() {
       }
     }
     const patch: Record<string, unknown> = {};
-    if (data.topicOrder) {
-      const validSlugs = new Set((await store.listTopics()).map((t) => t.topicSlug));
+    const validSlugs =
+      data.topicOrder || data.masteredTopicOverrides
+        ? new Set((await store.listTopics()).map((t) => t.topicSlug))
+        : null;
+    if (data.topicOrder && validSlugs) {
       patch.topicOrder = data.topicOrder.filter((s) => validSlugs.has(s));
     }
+    if (data.masteredTopicOverrides && validSlugs) {
+      patch.masteredTopicOverrides = Array.from(
+        new Set(data.masteredTopicOverrides.filter((s) => validSlugs.has(s)))
+      );
+    }
     if (data.morningReminderTime !== undefined) patch.morningReminderTime = data.morningReminderTime;
+    if (data.eveningPlanTime !== undefined) patch.eveningPlanTime = data.eveningPlanTime;
     if (data.eveningReminderTime !== undefined) patch.eveningReminderTime = data.eveningReminderTime;
+    if (data.quietStartTime !== undefined) patch.quietStartTime = data.quietStartTime;
+    if (data.quietEndTime !== undefined) patch.quietEndTime = data.quietEndTime;
+    const summaryTime = data.mondaySummaryTime ?? data.sundaySummaryTime;
     if (summaryTime !== undefined) patch.mondaySummaryTime = summaryTime;
+    if (data.examMode !== undefined) {
+      patch.examMode = normalizeExamModeRange({
+        enabled: data.examMode.enabled,
+        startDate: data.examMode.startDate,
+        endDate: data.examMode.endDate,
+        label: data.examMode.label ?? null,
+      });
+    }
     if (data.leetcodeUsername !== undefined) {
       const normalized = data.leetcodeUsername ? data.leetcodeUsername.trim() : null;
       patch.leetcodeUsername = normalized || null;
@@ -478,6 +551,197 @@ async function bootstrap() {
       backlog = await listBacklogAssignments(store, key, { todayItems: today });
     }
     res.json({ ok: true, settings: updated, ...(today ? { today, backlog } : {}) });
+  });
+
+  api.post('/onboarding/complete', async (req, res) => {
+    const schema = z.object({
+      javaConfidence: z.enum(['beginner', 'comfortable', 'strong']),
+      topicConfidence: z.record(z.string(), z.enum(['new', 'rusty', 'comfortable'])).default({}),
+      minutesPerEvening: z.number().int().min(20).max(240),
+      placementStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      placementEnd: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      quizAnswers: z.record(z.string(), z.string()).default({}),
+      levelOverride: z.enum(['beginner', 'intermediate', 'advanced']).nullable().optional(),
+      skip: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please complete all setup fields with valid dates and minutes.' });
+      return;
+    }
+    if (parsed.data.skip) {
+      const settings = await store.updateSettings({ onboardingCompleted: true });
+      res.json({ ok: true, settings });
+      return;
+    }
+    const [topics, problems, solvedRecords] = await Promise.all([
+      store.listTopics(),
+      store.listProblems(),
+      store.listSolvedRecords(),
+    ]);
+    const { profile, estimate } = buildOnboardingProfile({
+      javaConfidence: parsed.data.javaConfidence,
+      topicConfidence: parsed.data.topicConfidence,
+      quizAnswers: parsed.data.quizAnswers,
+      minutesPerEvening: parsed.data.minutesPerEvening,
+      placementStart: parsed.data.placementStart,
+      placementEnd: parsed.data.placementEnd,
+      levelOverride: parsed.data.levelOverride ?? null,
+      solvedRecords,
+      problems,
+      topics,
+    });
+    const settings = await store.updateSettings({
+      onboardingCompleted: true,
+      onboardingProfile: profile,
+      dailyTarget: estimate.recommendedDailyTarget,
+      topicOrder: estimate.suggestedTopicOrder,
+    });
+    res.json({ ok: true, settings, profile, estimate });
+  });
+
+  api.get('/roadmap', async (_req, res) => {
+    const key = getIstDateKey();
+    const [settings, topics, problems, solvedRecords, tutorThreads, masteryRecords, weekPlan] =
+      await Promise.all([
+        store.getSettings(),
+        store.listTopics(),
+        store.listProblems(),
+        store.listSolvedRecords(),
+        store.listTutorThreads(),
+        store.listPatternMastery(),
+        ensureWeeklyPlan(store, key),
+      ]);
+    const topicMastery = computeTopicMastery({
+      topics,
+      problems,
+      solvedRecords,
+      tutorThreads,
+      masteryRecords,
+      overrides: settings.masteredTopicOverrides ?? [],
+      activeTopicSlug: weekPlan.topicSlug,
+    });
+    const roadmap = buildRoadmap({
+      todayKey: key,
+      settings,
+      topics,
+      problems,
+      solvedRecords,
+      masteryStatuses: topicMastery,
+    });
+    res.json({ roadmap, topicMastery, examModeActive: isExamModeActive(settings, key) });
+  });
+
+  api.post('/mastery/override', async (req, res) => {
+    const schema = z.object({
+      topicSlug: z.string().min(1).max(80),
+      mastered: z.boolean(),
+      advanceWeek: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid mastery override payload.' });
+      return;
+    }
+    const key = getIstDateKey();
+    const [settings, topics, problems, solvedRecords, tutorThreads, masteryRecords] =
+      await Promise.all([
+        store.getSettings(),
+        store.listTopics(),
+        store.listProblems(),
+        store.listSolvedRecords(),
+        store.listTutorThreads(),
+        store.listPatternMastery(),
+      ]);
+    const resolved = resolveTopicSlug(parsed.data.topicSlug) ?? parsed.data.topicSlug;
+    if (!topics.some((t) => t.topicSlug === resolved)) {
+      res.status(400).json({ error: `Unknown topic "${parsed.data.topicSlug}".` });
+      return;
+    }
+    const nextOverrides = new Set(settings.masteredTopicOverrides ?? []);
+    if (parsed.data.mastered) nextOverrides.add(resolved);
+    else nextOverrides.delete(resolved);
+    const updatedSettings = await store.updateSettings({
+      masteredTopicOverrides: Array.from(nextOverrides),
+    });
+
+    const weekPlan = await ensureWeeklyPlan(store, key, { settings: updatedSettings, topics });
+    const topicMastery = computeTopicMastery({
+      topics,
+      problems,
+      solvedRecords,
+      tutorThreads,
+      masteryRecords,
+      overrides: updatedSettings.masteredTopicOverrides ?? [],
+      activeTopicSlug: weekPlan.topicSlug,
+    });
+
+    let nextWeekPlan = weekPlan;
+    let today = undefined;
+    if (parsed.data.mastered && parsed.data.advanceWeek && weekPlan.topicSlug === resolved) {
+      const nextSlug = getNextUnmasteredTopicSlug(
+        updatedSettings.topicOrder,
+        resolved,
+        topicMastery
+      );
+      if (nextSlug && nextSlug !== resolved) {
+        const replanned = await setWeekTopicAndReplan(store, nextSlug, key);
+        nextWeekPlan = replanned.plan;
+        today = replanned.today;
+      }
+    }
+
+    res.json({
+      ok: true,
+      settings: updatedSettings,
+      weekPlan: nextWeekPlan,
+      topicMastery,
+      ...(today ? { today } : {}),
+    });
+  });
+
+  api.get('/quiz/generate', async (_req, res) => {
+    const questions = generatePatternQuiz(`${Date.now()}-${Math.random()}`, 5);
+    res.json({ questions });
+  });
+
+  api.post('/quiz/submit', async (req, res) => {
+    const schema = z.object({
+      questions: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            clue: z.string().min(1),
+            options: z.array(z.string()).min(2).max(6),
+            correctPattern: z.string().min(1),
+            explanation: z.string().min(1),
+          })
+        )
+        .min(1)
+        .max(10),
+      answers: z.record(z.string(), z.string()),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid quiz submission.' });
+      return;
+    }
+    const graded = gradePatternQuiz(parsed.data.questions, parsed.data.answers);
+    const session = {
+      id: `quiz_${crypto.randomUUID()}`,
+      score: graded.score,
+      total: graded.total,
+      results: graded.results,
+      completedAt: new Date().toISOString(),
+    };
+    await store.insertQuizSession(session);
+    const history = await store.listQuizSessions(10);
+    res.json({ ok: true, session, history });
+  });
+
+  api.get('/quiz/history', async (_req, res) => {
+    const history = await store.listQuizSessions(10);
+    res.json({ history });
   });
 
   api.post('/sync', async (_req, res) => {

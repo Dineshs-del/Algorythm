@@ -9,6 +9,7 @@ import {
   type ProactiveMessage,
 } from '../shared/algorythm.ts';
 import type { CoachStore } from '../shared/db-interface.ts';
+import { isExamModeActive } from '../shared/learning-system.ts';
 import { ensureDailyPlan, ensureWeeklyPlan, finalizeWeekAndPlanNext } from '../shared/planner.ts';
 import { sendProactiveToTelegram } from '../shared/telegram.ts';
 import {
@@ -59,7 +60,15 @@ async function handleSyncProactiveUpdates(
   todayKey: string,
   now: Date
 ): Promise<void> {
-  if (!syncResult || !syncResult.ok || isQuietHoursIst(now)) return;
+  const settings = await store.getSettings();
+  if (
+    !syncResult ||
+    !syncResult.ok ||
+    isQuietHoursIst(now, settings) ||
+    isExamModeActive(settings, todayKey)
+  ) {
+    return;
+  }
   const nowIso = now.toISOString();
 
   // 1. Celebrate newly solved problems (at most once/day, ask approach + time complexity)
@@ -154,13 +163,14 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
       await handleSyncProactiveUpdates(store, syncResult, recentKeys, todayKey, now);
     }
 
-    // Respect quiet hours (22:00–07:30 IST) for all proactive notifications
-    if (isQuietHoursIst(now)) return;
+    // Respect quiet hours (default 22:00–07:30 IST) and Exam Mode for all proactive messages
+    if (isQuietHoursIst(now, settings) || isExamModeActive(settings, todayKey)) return;
 
     const needMorning = isWithinReminderWindow(now, settings.morningReminderTime, 20);
+    const needEveningPlan = isWithinReminderWindow(now, settings.eveningPlanTime || '18:30', 20);
     const needEvening = isWithinReminderWindow(now, settings.eveningReminderTime, 20);
     const needMondaySummary = isWithinReminderWindow(now, settings.mondaySummaryTime, 20, 1);
-    if (!needMorning && !needEvening && !needMondaySummary) return;
+    if (!needMorning && !needEveningPlan && !needEvening && !needMondaySummary) return;
 
     // 2. Morning reminder (default 08:00 IST): Today's problems + idle-tier voice
     if (needMorning && settings.importCompleted) {
@@ -179,6 +189,26 @@ export async function runSchedulerTick(store: CoachStore, now: Date = new Date()
           idleStatus,
         });
         await deliverProactive(store, recentKeys, key, 'morning', msg, nowIso);
+      }
+    }
+
+    // 2b. Evening plan (default 18:30 IST): tonight's lineup
+    if (needEveningPlan && settings.importCompleted) {
+      const key = buildReminderDedupeKey('evening_plan', todayKey);
+      if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
+        const [weekPlan, today] = await Promise.all([
+          ensureWeeklyPlan(store, todayKey),
+          ensureDailyPlan(store, todayKey, nowIso),
+        ]);
+        const pending = today.filter((a) => a.status === 'pending');
+        const { idleStatus } = await loadIdleContext(store, todayKey, now, weekPlan.topicName, today);
+        const msg = composeProactiveMessage({
+          kind: 'evening_plan',
+          topicName: weekPlan.topicName,
+          pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+          idleStatus,
+        });
+        await deliverProactive(store, recentKeys, key, 'evening_plan', msg, nowIso);
       }
     }
 

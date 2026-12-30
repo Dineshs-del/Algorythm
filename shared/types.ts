@@ -68,6 +68,8 @@ export interface DailyAssignment {
   completedAt: string | null;
   position: number;
   notes: string | null;
+  pickReason?: string | null;
+  rampForSlug?: string | null;
   problem?: Problem;
   solvedRecord?: SolvedRecord | null;
 }
@@ -198,11 +200,124 @@ export interface SyncLogEntry {
   errorMessage: string | null;
 }
 
+export type ConfidenceLevel = 'new' | 'rusty' | 'comfortable';
+export type JavaConfidence = 'beginner' | 'comfortable' | 'strong';
+export type LearnerLevel = 'beginner' | 'intermediate' | 'advanced';
+
+export interface OnboardingProfile {
+  javaConfidence: JavaConfidence;
+  topicConfidence: Record<string, ConfidenceLevel>;
+  minutesPerEvening: number; // 20..240
+  placementStart: string; // YYYY-MM-DD
+  placementEnd: string; // YYYY-MM-DD
+  estimatedLevel: LearnerLevel;
+  selectedLevel: LearnerLevel;
+  quizScore: number;
+  completedAt: string;
+}
+
+export interface ExamModeSettings {
+  enabled: boolean;
+  startDate: string | null; // YYYY-MM-DD IST
+  endDate: string | null; // YYYY-MM-DD IST
+  label: string | null;
+}
+
+export interface PatternMasteryRecord {
+  topicSlug: string;
+  pattern: string;
+  firstCleanSlug: string | null;
+  firstCleanSolvedAt: string | null;
+  followupCleanSlug: string | null;
+  followupCleanSolvedAt: string | null;
+  masteredOverride: boolean;
+  updatedAt: string;
+}
+
+export interface PatternMasteryStatus {
+  topicSlug: string;
+  pattern: string;
+  firstCleanSlug: string | null;
+  firstCleanSolvedAt: string | null;
+  followupCleanSlug: string | null;
+  followupCleanSolvedAt: string | null;
+  mastered: boolean;
+  overridden: boolean;
+  status: 'not_started' | 'in_progress' | 'mastered' | 'overridden';
+}
+
+export interface TopicMasteryStatus {
+  topicSlug: string;
+  name: string;
+  masteredPatternCount: number;
+  totalPatterns: number;
+  isMastered: boolean;
+  overridden: boolean;
+  isActive: boolean;
+  patterns: PatternMasteryStatus[];
+}
+
+export type RoadmapPhaseId = 'foundation' | 'patterns' | 'mixed' | 'mock_interviews';
+
+export interface RoadmapPhase {
+  id: RoadmapPhaseId;
+  title: string;
+  description: string;
+  startDate: string;
+  endDate: string;
+  status: 'done' | 'current' | 'upcoming';
+  progressPct: number;
+  milestone: string;
+}
+
+export interface RoadmapSummary {
+  placementStart: string;
+  placementEnd: string;
+  daysRemaining: number;
+  availableDays: number;
+  examDaysPaused: number;
+  paceStatus: 'ahead' | 'on_track' | 'behind';
+  currentPhaseId: RoadmapPhaseId;
+  recalculated: boolean;
+  recommendedDailyTarget: number;
+  summaryNote: string;
+  phases: RoadmapPhase[];
+}
+
+export interface QuizQuestion {
+  id: string;
+  clue: string;
+  options: string[];
+  correctPattern: string;
+  explanation: string;
+}
+
+export interface QuizAnswerResult {
+  questionId: string;
+  clue: string;
+  options: string[];
+  selectedPattern: string;
+  correctPattern: string;
+  isCorrect: boolean;
+  explanation: string;
+}
+
+export interface QuizSessionRecord {
+  id: string;
+  score: number;
+  total: number;
+  results: QuizAnswerResult[];
+  completedAt: string;
+}
+
 export interface CoachSettings {
   topicOrder: string[];
   dailyTarget: number; // 1 to 6, default 2
-  morningReminderTime: string; // HH:MM IST
-  eveningReminderTime: string; // HH:MM IST
+  morningReminderTime: string; // HH:MM IST (legacy / optional)
+  eveningPlanTime: string; // HH:MM IST (default 18:30)
+  eveningReminderTime: string; // HH:MM IST (default 21:00)
+  quietStartTime: string; // HH:MM IST (default 22:00)
+  quietEndTime: string; // HH:MM IST (default 07:30)
   mondaySummaryTime: string; // HH:MM IST
   sundaySummaryTime?: string; // legacy key preserved for older DB rows
   timezone: 'Asia/Kolkata';
@@ -214,6 +329,10 @@ export interface CoachSettings {
   lastSuccessfulSyncAt: string | null;
   leetcodeUsername: string | null;
   profileTotalSolved: number | null;
+  onboardingCompleted?: boolean;
+  onboardingProfile?: OnboardingProfile | null;
+  examMode?: ExamModeSettings;
+  masteredTopicOverrides?: string[];
 }
 
 export interface TopicProgressRow {
@@ -289,6 +408,7 @@ export interface IdleStatus {
   targetProblemSlug: string | null;
   weekTopicName: string | null;
   pendingCount: number;
+  examModePaused?: boolean;
 }
 
 export interface WeeklyReview {

@@ -1,4 +1,5 @@
-import { addDays, diffDays, getIstDateKey, getIstMinutesOfDay, getWeekStartIst } from './timezone.ts';
+import { isExamModeActive } from './learning-system.ts';
+import { addDays, diffDays, getIstDateKey, getIstMinutesOfDay, getWeekStartIst, parseHHMM } from './timezone.ts';
 import type {
   AvatarMood,
   ChatMessage,
@@ -29,14 +30,25 @@ export function getIstDayStartIso(dateKey: string): string {
   return new Date(Date.UTC(y, m - 1, d) - IST_OFFSET_MS).toISOString();
 }
 
-export function isQuietHoursIst(now: Date = new Date()): boolean {
+export function isQuietHoursIst(
+  now: Date = new Date(),
+  quiet?: { quietStartTime?: string | null; quietEndTime?: string | null }
+): boolean {
   const mins = getIstMinutesOfDay(now);
-  return mins >= QUIET_START_MINUTES || mins < QUIET_END_MINUTES;
+  const start = (quiet?.quietStartTime ? parseHHMM(quiet.quietStartTime) : null) ?? QUIET_START_MINUTES;
+  const end = (quiet?.quietEndTime ? parseHHMM(quiet.quietEndTime) : null) ?? QUIET_END_MINUTES;
+  if (start === end) return false;
+  if (start > end) {
+    // Overnight window, e.g. 22:00 -> 07:30
+    return mins >= start || mins < end;
+  }
+  return mins >= start && mins < end;
 }
 
 export function isProactiveNotificationKey(key: string): boolean {
   return (
     key.startsWith('morning:') ||
+    key.startsWith('evening_plan:') ||
     key.startsWith('evening:') ||
     key.startsWith('monday_summary:') ||
     key.startsWith('sunday_summary:') ||
@@ -147,6 +159,7 @@ export interface ComputeIdleInput {
   checkIns: DailyCheckIn[];
   settings: Pick<CoachSettings, 'authWarning' | 'lastSuccessfulSyncAt'> & {
     leetcodeUsername?: string | null;
+    examMode?: CoachSettings['examMode'];
   };
   latestSync?: SyncLogEntry | null;
   leetcodeConfigured?: boolean;
@@ -193,6 +206,26 @@ export function computeIdleStatus(input: ComputeIdleInput): IdleStatus {
 
   const pending = (input.pendingAssignments ?? []).filter((a) => a.status === 'pending');
   const target = pickTargetProblem(pending);
+  const examModePaused = isExamModeActive({ examMode: input.settings.examMode }, input.todayKey);
+
+  if (examModePaused) {
+    const sortedActive = Array.from(activeDates).sort().reverse();
+    return {
+      idleDays: 0,
+      tier: 'normal',
+      syncStale: syncHealth.stale,
+      syncWarningReason: syncHealth.reason,
+      uncountedDays: 0,
+      lastActiveDate: sortedActive[0] ?? null,
+      skipDayUsedThisWeek,
+      skipDaysExcused: [],
+      examModePaused: true,
+      targetProblemTitle: target.title,
+      targetProblemSlug: target.slug,
+      weekTopicName: input.weekTopicName ?? null,
+      pendingCount: pending.length,
+    };
+  }
 
   let endDate = input.todayKey;
   let uncountedDays = 0;
@@ -268,6 +301,10 @@ export function computeIdleStatus(input: ComputeIdleInput): IdleStatus {
         cursor = addDays(cursor, -1);
         continue;
       }
+    }
+    if (isExamModeActive({ examMode: input.settings.examMode }, cursor)) {
+      cursor = addDays(cursor, -1);
+      continue;
     }
     idleDays++;
     cursor = addDays(cursor, -1);
@@ -441,6 +478,9 @@ export function formatLearnerNotesForPrompt(notes: LearnerNote[]): string {
 }
 
 export function formatIdleStatusForPrompt(idle: IdleStatus): string {
+  if (idle.examModePaused) {
+    return 'Exam mode is active right now: daily plans, idle warnings, and streak loss are paused. Be supportive and do not pressure them to solve problems.';
+  }
   if (idle.syncStale) {
     return `Idle tracking paused: LeetCode sync is stale or failing (${idle.syncWarningReason ?? 'unknown reason'}). Do NOT accuse the user of skipping days or being lazy; stay neutral and mention sync needs a check if relevant.`;
   }
@@ -630,6 +670,12 @@ export type ProactiveEvent =
       idleStatus?: IdleStatus;
     }
   | {
+      kind: 'evening_plan';
+      topicName?: string | null;
+      pendingTitles: string[];
+      idleStatus?: IdleStatus;
+    }
+  | {
       kind: 'evening';
       pendingTitles: string[];
       hasCheckInToday?: boolean;
@@ -731,6 +777,33 @@ export function composeProactiveMessage(event: ProactiveEvent): ProactiveMessage
         title: `Morning plan${topicBit}`,
         body: `${count} lined up today: ${list}.`,
         chatText: `Good morning! Today's ${count}${topicBit}: ${list}.${staleNote}`,
+        mood: 'waiting',
+        url: '/?screen=today',
+      };
+    }
+
+    case 'evening_plan': {
+      const idleMsg = event.idleStatus
+        ? buildIdleLead(event.idleStatus, event.pendingTitles[0] ?? null)
+        : null;
+      if (idleMsg) return idleMsg;
+
+      const count = event.pendingTitles.length;
+      const topicBit = event.topicName ? ` (${event.topicName})` : '';
+      if (count === 0) {
+        return {
+          title: 'Evening plan ready',
+          body: "Tonight's list is clear. Open Algorythm for a quick pattern quiz or extra rep.",
+          chatText: "Evening plan: today's list is clear! Want a quick 5-question pattern quiz or an extra rep?",
+          mood: 'waiting',
+          url: '/?screen=today',
+        };
+      }
+      const list = event.pendingTitles.join(', ');
+      return {
+        title: `Tonight's plan${topicBit}`,
+        body: `${count} lined up: ${list}.`,
+        chatText: `Evening plan${topicBit} — ${count} lined up for tonight: ${list}. Start whenever you're settled in!`,
         mood: 'waiting',
         url: '/?screen=today',
       };

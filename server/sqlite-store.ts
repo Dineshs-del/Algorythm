@@ -16,9 +16,11 @@ import type {
   Difficulty,
   LearnerNote,
   LoginAttemptRecord,
+  PatternMasteryRecord,
   Problem,
   ProblemStatementRecord,
   PushSubscriptionRecord,
+  QuizSessionRecord,
   RevisionItem,
   RevisionReason,
   RevisionStatus,
@@ -35,7 +37,10 @@ const DEFAULT_SETTINGS: CoachSettings = {
   topicOrder: DEFAULT_TOPICS.map((t) => t.topicSlug),
   dailyTarget: 2,
   morningReminderTime: '08:00',
+  eveningPlanTime: '18:30',
   eveningReminderTime: '21:00',
+  quietStartTime: '22:00',
+  quietEndTime: '07:30',
   mondaySummaryTime: '08:00',
   timezone: 'Asia/Kolkata',
   importCursorSkip: 0,
@@ -46,6 +51,10 @@ const DEFAULT_SETTINGS: CoachSettings = {
   lastSuccessfulSyncAt: null,
   leetcodeUsername: null,
   profileTotalSolved: null,
+  onboardingCompleted: false,
+  onboardingProfile: null,
+  examMode: { enabled: false, startDate: null, endDate: null, label: null },
+  masteredTopicOverrides: [],
 };
 
 function parseJsonArray<T>(raw: unknown, fallback: T[] = []): T[] {
@@ -99,6 +108,8 @@ function rowToAssignment(row: Record<string, unknown>): DailyAssignment {
     completedAt: row.completed_at ? String(row.completed_at) : null,
     position: Number(row.position ?? 0),
     notes: row.notes ? String(row.notes) : null,
+    pickReason: row.pick_reason ? String(row.pick_reason) : null,
+    rampForSlug: row.ramp_for_slug ? String(row.ramp_for_slug) : null,
   };
 }
 
@@ -202,6 +213,27 @@ export class SqliteCoachStore implements CoachStore {
     }
     if (!threadColNames.has('lesson_offered')) {
       this.db.exec('ALTER TABLE tutor_threads ADD COLUMN lesson_offered INTEGER NOT NULL DEFAULT 0');
+    }
+    const migration8Path = path.resolve(
+      process.cwd(),
+      'migrations',
+      '0008_mastery_ramp_quiz.sql'
+    );
+    if (fs.existsSync(migration8Path)) {
+      const m8Sql = fs.readFileSync(migration8Path, 'utf-8');
+      const createOnly = m8Sql
+        .split('\n')
+        .filter((line) => !/^ALTER TABLE/i.test(line.trim()))
+        .join('\n');
+      this.db.exec(createOnly);
+    }
+    const asgnCols = this.db.prepare('PRAGMA table_info(daily_assignments)').all() as Array<{ name: string }>;
+    const asgnColNames = new Set(asgnCols.map((c) => c.name));
+    if (!asgnColNames.has('pick_reason')) {
+      this.db.exec('ALTER TABLE daily_assignments ADD COLUMN pick_reason TEXT');
+    }
+    if (!asgnColNames.has('ramp_for_slug')) {
+      this.db.exec('ALTER TABLE daily_assignments ADD COLUMN ramp_for_slug TEXT');
     }
   }
 
@@ -790,8 +822,9 @@ export class SqliteCoachStore implements CoachStore {
     return this.db.prepare(
       `INSERT INTO daily_assignments (
          id, date_key, slug, source, status, carry_over_from,
-         revision_id, revision_stage, scheduled_at, completed_at, position, notes
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         revision_id, revision_stage, scheduled_at, completed_at, position, notes,
+         pick_reason, ramp_for_slug
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          date_key = excluded.date_key,
          slug = excluded.slug,
@@ -803,7 +836,9 @@ export class SqliteCoachStore implements CoachStore {
          scheduled_at = excluded.scheduled_at,
          completed_at = excluded.completed_at,
          position = excluded.position,
-         notes = excluded.notes`
+         notes = excluded.notes,
+         pick_reason = excluded.pick_reason,
+         ramp_for_slug = excluded.ramp_for_slug`
     );
   }
 
@@ -820,7 +855,9 @@ export class SqliteCoachStore implements CoachStore {
       a.scheduledAt,
       a.completedAt,
       a.position,
-      a.notes
+      a.notes,
+      a.pickReason ?? null,
+      a.rampForSlug ?? null
     );
   }
 
@@ -841,7 +878,9 @@ export class SqliteCoachStore implements CoachStore {
           a.scheduledAt,
           a.completedAt,
           a.position,
-          a.notes
+          a.notes,
+          a.pickReason ?? null,
+          a.rampForSlug ?? null
         );
       }
     });
@@ -1592,6 +1631,78 @@ export class SqliteCoachStore implements CoachStore {
         record.source,
         record.fetchedAt,
         record.updatedAt
+      );
+  }
+
+  async listPatternMastery(): Promise<PatternMasteryRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM pattern_mastery ORDER BY topic_slug ASC, pattern ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      topicSlug: String(r.topic_slug),
+      pattern: String(r.pattern),
+      firstCleanSlug: r.first_clean_slug ? String(r.first_clean_slug) : null,
+      firstCleanSolvedAt: r.first_clean_solved_at ? String(r.first_clean_solved_at) : null,
+      followupCleanSlug: r.followup_clean_slug ? String(r.followup_clean_slug) : null,
+      followupCleanSolvedAt: r.followup_clean_solved_at ? String(r.followup_clean_solved_at) : null,
+      masteredOverride: Number(r.mastered_override ?? 0) === 1,
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertPatternMastery(record: PatternMasteryRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO pattern_mastery (
+           topic_slug, pattern, first_clean_slug, first_clean_solved_at,
+           followup_clean_slug, followup_clean_solved_at, mastered_override, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(topic_slug, pattern) DO UPDATE SET
+           first_clean_slug = excluded.first_clean_slug,
+           first_clean_solved_at = excluded.first_clean_solved_at,
+           followup_clean_slug = excluded.followup_clean_slug,
+           followup_clean_solved_at = excluded.followup_clean_solved_at,
+           mastered_override = excluded.mastered_override,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        record.topicSlug,
+        record.pattern,
+        record.firstCleanSlug,
+        record.firstCleanSolvedAt,
+        record.followupCleanSlug,
+        record.followupCleanSolvedAt,
+        record.masteredOverride ? 1 : 0,
+        record.updatedAt
+      );
+  }
+
+  async listQuizSessions(limit = 20): Promise<QuizSessionRecord[]> {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM quiz_sessions ORDER BY completed_at DESC LIMIT ?')
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      score: Number(r.score ?? 0),
+      total: Number(r.total ?? 5),
+      results: parseJsonArray<QuizSessionRecord['results'][number]>(r.questions_json),
+      completedAt: String(r.completed_at),
+    }));
+  }
+
+  async insertQuizSession(session: QuizSessionRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO quiz_sessions (id, score, total, questions_json, completed_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(
+        session.id,
+        session.score,
+        session.total,
+        JSON.stringify(session.results),
+        session.completedAt
       );
   }
 }

@@ -36,6 +36,7 @@ interface TodayViewProps {
   syncing: boolean;
   onOpenChat: () => void;
   onOpenProblemHelp: (slug: string) => void;
+  onOpenQuiz: () => void;
   onNavigateSettings: () => void;
 }
 
@@ -67,6 +68,7 @@ export function TodayView({
   syncing,
   onOpenChat,
   onOpenProblemHelp,
+  onOpenQuiz,
   onNavigateSettings,
 }: TodayViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -85,8 +87,12 @@ export function TodayView({
     setFeedback(null);
     try {
       if (action === 'hard') {
-        await api.markHard(id);
-        setFeedback('Added to revision queue (comes back in 3, 7, and 21 days).');
+        const res = await api.markHard(id);
+        setFeedback(
+          res.rampUpAssignment
+            ? `Added to revision (3, 7, 21 days) and lined up an easier warm-up: ${res.rampUpAssignment.problem?.title ?? res.rampUpAssignment.slug}.`
+            : 'Added to revision queue (comes back in 3, 7, and 21 days).'
+        );
       } else if (action === 'swap') {
         const res = await api.swapProblem(id);
         setFeedback(
@@ -201,7 +207,7 @@ export function TodayView({
               </span>
             </p>
           </div>
-          <div className="flex items-center">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={onOpenChat}
@@ -211,9 +217,43 @@ export function TodayView({
               <span className="sm:hidden">Chat</span>
               <span className="hidden sm:inline">Chat with Algorythm</span>
             </button>
+            <button
+              type="button"
+              onClick={onOpenQuiz}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-2xl bg-[#FCEEE1] px-3 py-1.5 text-xs font-semibold text-[#9A3808] transition-colors hover:bg-[#F5D8BD] whitespace-nowrap shrink-0 sm:min-h-[42px] sm:px-3.5 sm:py-2 sm:text-sm"
+            >
+              <HelpCircle className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+              Quiz me
+            </button>
           </div>
         </div>
       </section>
+
+      {data.examModeActive && (
+        <div
+          role="status"
+          className="flex flex-col gap-2 rounded-3xl bg-[#FFF2E2] p-4 shadow-[0_8px_24px_-16px_rgba(122,62,24,0.18)] sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div>
+            <p className="text-sm font-semibold text-[#6E3611]">
+              Exam mode active{data.settings.examMode?.label ? ` · ${data.settings.examMode.label}` : ''}
+            </p>
+            <p className="mt-0.5 text-xs text-[#6E4327]">
+              Daily plans, reminders, idle warnings, and streak loss are paused
+              {data.settings.examMode?.startDate && data.settings.examMode?.endDate
+                ? ` (${data.settings.examMode.startDate} to ${data.settings.examMode.endDate}).`
+                : '.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateSettings}
+            className="inline-flex min-h-[36px] shrink-0 items-center self-start rounded-2xl border border-[#E6C7AC] bg-[#FFF9F4] px-3 py-1.5 text-xs font-medium text-[#3B2112] hover:bg-white sm:self-center"
+          >
+            Edit dates
+          </button>
+        </div>
+      )}
 
       {/* Inline confirmation if weekly free skip day is already used */}
       {skipConfirmMsg && (
@@ -459,8 +499,14 @@ export function TodayView({
                       {title}
                     </h2>
 
+                    {item.pickReason && (
+                      <p className="mt-1 text-xs font-medium text-[#9A3808] sm:text-sm">
+                        Why picked: {item.pickReason}
+                      </p>
+                    )}
+
                     {item.notes && (
-                      <p className="mt-1 text-xs text-[#6E4327] sm:mt-1.5 sm:text-sm">{item.notes}</p>
+                      <p className="mt-0.5 text-xs text-[#6E4327] sm:text-sm">{item.notes}</p>
                     )}
 
                     {isSolved && (

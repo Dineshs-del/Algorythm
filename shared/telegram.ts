@@ -427,9 +427,10 @@ export function formatTodayTelegram(
     const url = `https://leetcode.com/problems/${encodeURIComponent(item.slug)}/`;
     const statusIcon = item.status === 'solved' ? '✅' : '▫️';
     const idPrefix = prob?.frontendId != null ? `#${prob.frontendId} ` : '';
+    const reasonLine = item.pickReason ? `\n    <i>${escapeTelegramHtml(item.pickReason)}</i>` : '';
     lines.push(
       `${statusIcon} <b>${num}.</b> <a href="${url}">${escapeTelegramHtml(idPrefix + title)}</a>`,
-      `    ${escapeTelegramHtml(diffSegment + sourceTag(item))}`
+      `    ${escapeTelegramHtml(diffSegment + sourceTag(item))}${reasonLine}`
     );
 
     if (item.status === 'pending') {
@@ -665,8 +666,10 @@ export async function processTelegramUpdate(
 
     try {
       if (action === 'hard') {
-        await markProblemHard(deps.store, assignmentId, todayKey);
-        toast = 'Added to revision queue (3, 7, 21 days).';
+        const marked = await markProblemHard(deps.store, assignmentId, todayKey);
+        toast = marked.rampUpAssignment
+          ? `Added to revision + easier warm-up: ${marked.rampUpAssignment.problem?.title ?? marked.rampUpAssignment.slug}.`
+          : 'Added to revision queue (3, 7, 21 days).';
       } else if (action === 'swap') {
         const swapped = await swapAssignedProblem(deps.store, assignmentId, todayKey);
         toast = swapped.added

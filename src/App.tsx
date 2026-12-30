@@ -14,7 +14,8 @@ import { BunnyStaticMark } from './components/AlgorythmBunnySlot.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { FloatingBunny, type AppScreen } from './components/FloatingBunny.tsx';
 import { LoginView } from './components/LoginView.tsx';
-import { ProgressView } from './components/ProgressView.tsx';
+import { OnboardingWizard } from './components/OnboardingWizard.tsx';
+import { ProgressView, type ProgressSubTab } from './components/ProgressView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { SolvedView } from './components/SolvedView.tsx';
 import { TodayView } from './components/TodayView.tsx';
@@ -68,6 +69,7 @@ function deriveBuddyState(params: {
   recentSolveBoost: boolean;
   screen: AppScreen;
   chatMood: AvatarMood;
+  examModeActive?: boolean;
 }): { mood: AvatarMood; line: string; bubble: string | null } {
   const {
     today,
@@ -78,6 +80,7 @@ function deriveBuddyState(params: {
     recentSolveBoost,
     screen,
     chatMood,
+    examModeActive,
   } = params;
   const activeItems = today.filter((a) => a.status !== 'skipped');
   const pendingCount = activeItems.filter((a) => a.status === 'pending').length;
@@ -89,6 +92,14 @@ function deriveBuddyState(params: {
       mood: chatMood,
       line: '',
       bubble: null,
+    };
+  }
+
+  if (examModeActive) {
+    return {
+      mood: 'waiting',
+      line: 'Exam mode is on — plans, nudges, and streak loss are paused. Good luck!',
+      bubble: 'Exam mode',
     };
   }
 
@@ -191,6 +202,10 @@ function CoachApp() {
   const [recentSolveBoost, setRecentSolveBoost] = useState(false);
   const [chatMood, setChatMood] = useState<AvatarMood>('waiting');
   const [solvedRefreshKey, setSolvedRefreshKey] = useState(0);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [setupDismissed, setSetupDismissed] = useState(false);
+  const [progressSubTab, setProgressSubTab] = useState<ProgressSubTab>('overview');
+  const [progressSubTabNonce, setProgressSubTabNonce] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
 
@@ -531,10 +546,12 @@ function CoachApp() {
         recentSolveBoost,
         screen,
         chatMood,
+        examModeActive: summary?.examModeActive,
       }),
     [
       summary?.today,
       summary?.settings.importCompleted,
+      summary?.examModeActive,
       syncing,
       importState.running,
       importState.interrupted,
@@ -680,6 +697,11 @@ function CoachApp() {
                     void chatSession.openTutorChat(slug);
                     navigate('chat');
                   }}
+                  onOpenQuiz={() => {
+                    setProgressSubTab('quiz');
+                    setProgressSubTabNonce((n) => n + 1);
+                    navigate('progress');
+                  }}
                   onNavigateSettings={() => navigate('settings')}
                 />
               )}
@@ -708,7 +730,12 @@ function CoachApp() {
                 />
               )}
               {screen === 'progress' && (
-                <ProgressView data={summary} onRefresh={() => loadSummary()} />
+                <ProgressView
+                  data={summary}
+                  onRefresh={() => loadSummary()}
+                  initialSubTab={progressSubTab}
+                  subTabNonce={progressSubTabNonce}
+                />
               )}
               {screen === 'settings' && (
                 <SettingsView
@@ -717,11 +744,30 @@ function CoachApp() {
                   onSyncNow={() => handleSyncNow()}
                   syncing={syncing}
                   onLogout={handleLogout}
+                  onOpenSetup={() => setSetupOpen(true)}
                 />
               )}
             </>
           ) : null}
         </main>
+
+        {summary && (setupOpen || (!summary.settings.onboardingCompleted && !setupDismissed)) && (
+          <OnboardingWizard
+            topics={summary.topics}
+            solvedCount={summary.progress.totals.profileTotalSolved ?? summary.progress.totals.solved}
+            initialProfile={summary.settings.onboardingProfile ?? null}
+            canClose={setupOpen}
+            onComplete={async () => {
+              setSetupOpen(false);
+              setSetupDismissed(true);
+              await loadSummary();
+            }}
+            onClose={() => {
+              setSetupOpen(false);
+              setSetupDismissed(true);
+            }}
+          />
+        )}
 
         {/* Single persistent shared 3D bunny across Today, Chat, Progress, and Settings */}
         {summary && (

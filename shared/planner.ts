@@ -1,5 +1,12 @@
 import { buildWeeklyReview } from './algorythm.ts';
 import type { CoachStore } from './db-interface.ts';
+import {
+  buildPickReason,
+  computeTopicMastery,
+  findEasierRampUpProblem,
+  getNextUnmasteredTopicSlug,
+  isExamModeActive,
+} from './learning-system.ts';
 import { DEFAULT_TOPICS, TOPIC_TAG_ALIASES, resolveTopicSlug } from './seed.ts';
 import { addDays, diffDays, getIstDateKey, getIstDayOfWeek, getWeekStartIst } from './timezone.ts';
 import type {
@@ -160,8 +167,22 @@ export async function ensureWeeklyPlan(
   const prevPlan = await store.getWeeklyPlan(prevWeekStart);
   let nextTopicSlug = order[0];
   if (prevPlan) {
-    const idx = order.indexOf(prevPlan.topicSlug);
-    nextTopicSlug = idx >= 0 ? order[(idx + 1) % order.length] : order[0];
+    const [problems, solvedList, tutorThreads, masteryRecords] = await Promise.all([
+      store.listProblems(),
+      store.listSolvedRecords(),
+      store.listTutorThreads(),
+      store.listPatternMastery(),
+    ]);
+    const masteryStatuses = computeTopicMastery({
+      topics,
+      problems,
+      solvedRecords: solvedList,
+      tutorThreads,
+      masteryRecords,
+      overrides: settings.masteredTopicOverrides ?? [],
+      activeTopicSlug: prevPlan.topicSlug,
+    });
+    nextTopicSlug = getNextUnmasteredTopicSlug(order, prevPlan.topicSlug, masteryStatuses);
   }
 
   const now = new Date().toISOString();
@@ -184,23 +205,40 @@ export async function ensureWeeklyPlan(
 export async function hydrateAssignments(
   store: CoachStore,
   assignments: DailyAssignment[],
-  preloaded?: { problemMap?: Map<string, Problem>; solvedMap?: Map<string, SolvedRecord> }
+  preloaded?: {
+    problemMap?: Map<string, Problem>;
+    solvedMap?: Map<string, SolvedRecord>;
+    weekTopicName?: string | null;
+  }
 ): Promise<DailyAssignment[]> {
   if (assignments.length === 0) return [];
-  const slugs = assignments.map((a) => a.slug);
+  const allSlugs = Array.from(
+    new Set([
+      ...assignments.map((a) => a.slug),
+      ...assignments.map((a) => a.rampForSlug).filter((s): s is string => Boolean(s)),
+    ])
+  );
   const problemMap =
     preloaded?.problemMap ??
-    new Map((await store.getProblemsBySlugs(slugs)).map((p) => [p.slug, p]));
+    new Map((await store.getProblemsBySlugs(allSlugs)).map((p) => [p.slug, p]));
   const solvedMap =
     preloaded?.solvedMap ??
-    new Map((await store.getSolvedRecordsBySlugs(slugs)).map((s) => [s.slug, s]));
+    new Map((await store.getSolvedRecordsBySlugs(assignments.map((a) => a.slug))).map((s) => [s.slug, s]));
   return assignments
     .sort((a, b) => a.position - b.position)
-    .map((a) => ({
-      ...a,
-      problem: problemMap.get(a.slug),
-      solvedRecord: solvedMap.get(a.slug) ?? null,
-    }));
+    .map((a) => {
+      const prob = problemMap.get(a.slug);
+      const hardTitle = a.rampForSlug ? problemMap.get(a.rampForSlug)?.title ?? a.rampForSlug : null;
+      return {
+        ...a,
+        problem: prob,
+        solvedRecord: solvedMap.get(a.slug) ?? null,
+        pickReason: buildPickReason(a, prob, {
+          weekTopicName: preloaded?.weekTopicName ?? null,
+          hardTitle,
+        }),
+      };
+    });
 }
 
 /**
@@ -450,7 +488,12 @@ export async function ensureDailyPlan(
 
   const existing = await store.listAssignmentsByDate(dateKey);
   if (existing.length > 0) {
-    return hydrateAssignments(store, existing);
+    return hydrateAssignments(store, existing, { weekTopicName: weekPlan.topicName });
+  }
+
+  // Pause new daily assignments during Exam Mode.
+  if (isExamModeActive(settings, dateKey)) {
+    return [];
   }
 
   // Never generate a new daily plan before the first full LeetCode import finishes.
@@ -512,11 +555,13 @@ export async function ensureDailyPlan(
 
   const pushCarry = (prev: DailyAssignment) => {
     chosenSlugs.add(prev.slug);
+    const prob = problemMap.get(prev.slug);
+    const source: DailyAssignment['source'] = prev.source === 'revision' ? 'revision' : 'carry_over';
     const carried: DailyAssignment = {
       id: makeId('asgn'),
       dateKey,
       slug: prev.slug,
-      source: prev.source === 'revision' ? 'revision' : 'carry_over',
+      source,
       status: 'pending',
       carryOverFrom: prev.dateKey,
       revisionId: prev.revisionId,
@@ -525,6 +570,12 @@ export async function ensureDailyPlan(
       completedAt: null,
       position: picked.length,
       notes: prev.notes,
+      pickReason: buildPickReason(
+        { source, carryOverFrom: prev.dateKey, revisionStage: prev.revisionStage, rampForSlug: prev.rampForSlug, pickReason: null },
+        prob,
+        { weekTopicName: weekPlan.topicName }
+      ),
+      rampForSlug: prev.rampForSlug ?? null,
     };
     assignmentsToWrite.push(carried, { ...prev, status: 'skipped' });
     picked.push(carried);
@@ -532,6 +583,7 @@ export async function ensureDailyPlan(
 
   const pushRevision = (rev: RevisionItem) => {
     chosenSlugs.add(rev.slug);
+    const prob = problemMap.get(rev.slug);
     const revAsgn: DailyAssignment = {
       id: makeId('asgn'),
       dateKey,
@@ -545,6 +597,12 @@ export async function ensureDailyPlan(
       completedAt: null,
       position: picked.length,
       notes: `Revision stage ${rev.stage} (${getRevisionIntervalDays(rev.stage)}d)`,
+      pickReason: buildPickReason(
+        { source: 'revision', carryOverFrom: null, revisionStage: rev.stage, rampForSlug: null, pickReason: null },
+        prob,
+        { weekTopicName: weekPlan.topicName }
+      ),
+      rampForSlug: null,
     };
     assignmentsToWrite.push(revAsgn);
     revisionsToWrite.push({ ...rev, status: 'assigned' });
@@ -566,6 +624,12 @@ export async function ensureDailyPlan(
       completedAt: null,
       position: picked.length,
       notes: null,
+      pickReason: buildPickReason(
+        { source: 'new', carryOverFrom: null, revisionStage: null, rampForSlug: null, pickReason: null },
+        prob,
+        { weekTopicName: weekPlan.topicName }
+      ),
+      rampForSlug: null,
     };
     assignmentsToWrite.push(asgn);
     picked.push(asgn);
@@ -654,7 +718,11 @@ export async function ensureDailyPlan(
     await store.upsertRevisionsBulk(revisionsToWrite);
   }
 
-  return hydrateAssignments(store, picked, { problemMap, solvedMap });
+  return hydrateAssignments(store, picked, {
+    problemMap,
+    solvedMap,
+    weekTopicName: weekPlan.topicName,
+  });
 }
 
 /**
@@ -725,6 +793,12 @@ export async function applyDailyTargetChange(
         completedAt: null,
         position: maxPos + 1 + addedCount,
         notes: null,
+        pickReason: buildPickReason(
+          { source: 'new', carryOverFrom: null, revisionStage: null, rampForSlug: null, pickReason: null },
+          prob,
+          { weekTopicName: weekPlan.topicName }
+        ),
+        rampForSlug: null,
       });
       addedCount++;
     }
@@ -884,6 +958,12 @@ export async function setWeekTopicAndReplan(
       completedAt: null,
       position: kept.length + i,
       notes: null,
+      pickReason: buildPickReason(
+        { source: 'new', carryOverFrom: null, revisionStage: null, rampForSlug: null, pickReason: null },
+        candidates[i],
+        { weekTopicName: plan.topicName }
+      ),
+      rampForSlug: null,
     };
     await store.upsertAssignment(asgn);
     kept.push(asgn);
@@ -982,6 +1062,12 @@ export async function replacePreSolvedTodayAssignments(
       completedAt: null,
       position: pos,
       notes: null,
+      pickReason: buildPickReason(
+        { source: 'new', carryOverFrom: null, revisionStage: null, rampForSlug: null, pickReason: null },
+        candidates[i],
+        { weekTopicName: weekPlan.topicName }
+      ),
+      rampForSlug: null,
     });
   }
 
@@ -1485,6 +1571,12 @@ export async function swapAssignedProblem(
       completedAt: null,
       position: target.position,
       notes: null,
+      pickReason: buildPickReason(
+        { source: 'new', carryOverFrom: null, revisionStage: null, rampForSlug: null, pickReason: null },
+        replacement,
+        { weekTopicName: weekPlan.topicName }
+      ),
+      rampForSlug: null,
     };
     await store.upsertAssignment(added);
   }
@@ -1520,14 +1612,15 @@ export async function skipTodayProblems(
 }
 
 /**
- * Marks a problem as too hard and schedules spaced revision starting in 3 days.
+ * Marks a problem as too hard, schedules a spaced revision starting in 3 days,
+ * and assigns an easier unsolved free problem of the same pattern as a ramp-up.
  */
 export async function markProblemHard(
   store: CoachStore,
   slugOrId: string,
   dateKey: string = getIstDateKey(),
   nowIso: string = new Date().toISOString()
-): Promise<{ revision: RevisionItem; slug: string }> {
+): Promise<{ revision: RevisionItem; slug: string; rampUpAssignment: DailyAssignment | null }> {
   const todayList = await store.listAssignmentsByDate(dateKey);
   const matched = todayList.find((a) => a.id === slugOrId || a.slug === slugOrId);
   const slug = matched?.slug ?? slugOrId;
@@ -1542,7 +1635,50 @@ export async function markProblemHard(
       notes: `Marked hard — revision due ${revision.dueDate}`,
     });
   }
-  return { revision, slug };
+
+  // Assign an easier unsolved free problem of the same pattern first (warm-up before retrying).
+  let rampUpAssignment: DailyAssignment | null = null;
+  const existingRamp = todayList.find((a) => a.rampForSlug === slug && a.status === 'pending');
+  if (existingRamp) {
+    const [hydratedExisting] = await hydrateAssignments(store, [existingRamp]);
+    rampUpAssignment = hydratedExisting ?? existingRamp;
+  } else {
+    const [problems, solvedList] = await Promise.all([
+      store.listProblems(),
+      store.listSolvedRecords(),
+    ]);
+    const solvedMap = new Map(solvedList.map((s) => [s.slug, s]));
+    const excludeSlugs = new Set(todayList.map((a) => a.slug));
+    const easier = findEasierRampUpProblem(problem, problems, solvedMap, excludeSlugs);
+    if (easier) {
+      const maxPos = todayList.reduce((m, a) => Math.max(m, a.position), -1);
+      const pat = easier.curatedPattern || problem.curatedPattern || easier.topicTags[0] || 'same pattern';
+      const draft: DailyAssignment = {
+        id: makeId('asgn'),
+        dateKey,
+        slug: easier.slug,
+        source: 'new',
+        status: 'pending',
+        carryOverFrom: null,
+        revisionId: null,
+        revisionStage: null,
+        scheduledAt: nowIso,
+        completedAt: null,
+        position: maxPos + 1,
+        notes: `Warm-up before retrying ${problem.title}`,
+        pickReason: `Easier ${pat} warm-up before retrying ${problem.title}`,
+        rampForSlug: slug,
+      };
+      await store.upsertAssignment(draft);
+      const [hydratedRamp] = await hydrateAssignments(store, [draft], {
+        problemMap: new Map([[easier.slug, easier], [problem.slug, problem]]),
+        solvedMap,
+      });
+      rampUpAssignment = hydratedRamp ?? draft;
+    }
+  }
+
+  return { revision, slug, rampUpAssignment };
 }
 
 /**
@@ -1650,9 +1786,18 @@ export async function computeProgress(
 
   let streakDays = 0;
   let cursor = completedDateSet.has(dateKey) ? dateKey : addDays(dateKey, -1);
-  while (completedDateSet.has(cursor)) {
-    streakDays++;
-    cursor = addDays(cursor, -1);
+  let examSkips = 0;
+  while (examSkips < 120) {
+    if (completedDateSet.has(cursor)) {
+      streakDays++;
+      cursor = addDays(cursor, -1);
+    } else if (isExamModeActive(settings, cursor)) {
+      // Exam mode pauses streak loss across the configured date range
+      examSkips++;
+      cursor = addDays(cursor, -1);
+    } else {
+      break;
+    }
   }
 
   const sortedDates = Array.from(completedDateSet).sort();
@@ -1758,8 +1903,22 @@ export async function finalizeWeekAndPlanNext(
     : DEFAULT_TOPICS.map((t) => t.topicSlug);
   const topicMap = new Map(topics.map((t) => [t.topicSlug, t.name]));
 
-  const currentIdx = order.indexOf(currentPlan.topicSlug);
-  const nextSlug = currentIdx >= 0 ? order[(currentIdx + 1) % order.length] : order[0];
+  const [allProblems, allSolved, tutorThreads, masteryRecords] = await Promise.all([
+    store.listProblems(),
+    store.listSolvedRecords(),
+    store.listTutorThreads(),
+    store.listPatternMastery(),
+  ]);
+  const masteryStatuses = computeTopicMastery({
+    topics,
+    problems: allProblems,
+    solvedRecords: allSolved,
+    tutorThreads,
+    masteryRecords,
+    overrides: settings.masteredTopicOverrides ?? [],
+    activeTopicSlug: currentPlan.topicSlug,
+  });
+  const nextSlug = getNextUnmasteredTopicSlug(order, currentPlan.topicSlug, masteryStatuses);
   const nextName = topicMap.get(nextSlug) ?? nextSlug;
 
   const review = buildWeeklyReview({

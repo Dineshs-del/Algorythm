@@ -1,18 +1,29 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { formatDateKeyShort } from '../../shared/timezone.ts';
 import type { AppSummaryResponse } from '../lib/api.ts';
 import { api } from '../lib/api.ts';
+import { QuizView } from './QuizView.tsx';
+import { RoadmapView } from './RoadmapView.tsx';
+
+export type ProgressSubTab = 'overview' | 'roadmap' | 'quiz';
 
 interface ProgressViewProps {
   data: AppSummaryResponse;
   onRefresh: () => Promise<void>;
+  initialSubTab?: ProgressSubTab;
+  subTabNonce?: number;
 }
 
-export function ProgressView({ data, onRefresh }: ProgressViewProps) {
+export function ProgressView({ data, onRefresh, initialSubTab = 'overview', subTabNonce = 0 }: ProgressViewProps) {
   const { progress, topics } = data;
+  const [subTab, setSubTab] = useState<ProgressSubTab>(initialSubTab);
   const [changingTopic, setChangingTopic] = useState(false);
   const [selectedTopic, setSelectedTopic] = useState(progress.weekPlan.topicSlug);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab, subTabNonce]);
 
   const totalCatalog =
     progress.totals.easyTotal + progress.totals.mediumTotal + progress.totals.hardTotal;
@@ -35,18 +46,60 @@ export function ProgressView({ data, onRefresh }: ProgressViewProps) {
   };
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-[#3B2112] sm:text-3xl">
-          Progress
-        </h1>
-        <p className="mt-1 text-sm text-[#6E4327]">
-          Week of {formatDateKeyShort(progress.weekPlan.weekStart)}
-          <span className="mx-2 text-[#D8B496]" aria-hidden="true">·</span>
-          Focus: {progress.weekPlan.topicName}
-        </p>
+    <div className="space-y-6 sm:space-y-8">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#3B2112] sm:text-3xl">
+            Progress
+          </h1>
+          <p className="mt-1 text-sm text-[#6E4327]">
+            Week of {formatDateKeyShort(progress.weekPlan.weekStart)}
+            <span className="mx-2 text-[#D8B496]" aria-hidden="true">·</span>
+            Focus: {progress.weekPlan.topicName}
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Progress sections"
+          className="inline-flex self-start rounded-2xl bg-[#F2DFCE] p-1"
+        >
+          {(
+            [
+              ['overview', 'Overview'],
+              ['roadmap', 'Roadmap'],
+              ['quiz', 'Quiz me'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={subTab === id}
+              onClick={() => setSubTab(id)}
+              className={`min-h-[36px] rounded-xl px-3.5 text-xs font-semibold transition-colors whitespace-nowrap sm:text-sm ${
+                subTab === id
+                  ? 'bg-[#FFF9F4] text-[#9A3808] shadow-sm'
+                  : 'text-[#6E4327] hover:text-[#3B2112]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
+      {subTab === 'roadmap' && data.roadmap && data.topicMastery ? (
+        <RoadmapView
+          roadmap={data.roadmap}
+          topicMastery={data.topicMastery}
+          examModeActive={data.examModeActive}
+          onRefresh={onRefresh}
+        />
+      ) : subTab === 'quiz' ? (
+        <QuizView />
+      ) : (
+        <>
       {/* Top stats row */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="rounded-3xl bg-[#FFF9F4] p-5 shadow-[0_10px_30px_-14px_rgba(122,62,24,0.16)]">
@@ -255,6 +308,8 @@ export function ProgressView({ data, onRefresh }: ProgressViewProps) {
           </table>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

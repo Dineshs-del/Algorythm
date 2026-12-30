@@ -9,9 +9,11 @@ import type {
   DailyCheckIn,
   LearnerNote,
   LoginAttemptRecord,
+  PatternMasteryRecord,
   Problem,
   ProblemStatementRecord,
   PushSubscriptionRecord,
+  QuizSessionRecord,
   RevisionItem,
   SolvedRecord,
   SubmissionRecord,
@@ -137,4 +139,10 @@ export interface CoachStore {
   // Cached LeetCode problem statements (or user-pasted fallback)
   getProblemStatement(slug: string): Promise<ProblemStatementRecord | null>;
   upsertProblemStatement(record: ProblemStatementRecord): Promise<void>;
+
+  // Pattern mastery tracking & 5-question pattern quiz sessions
+  listPatternMastery(): Promise<PatternMasteryRecord[]>;
+  upsertPatternMastery(record: PatternMasteryRecord): Promise<void>;
+  listQuizSessions(limit?: number): Promise<QuizSessionRecord[]>;
+  insertQuizSession(session: QuizSessionRecord): Promise<void>;
 }

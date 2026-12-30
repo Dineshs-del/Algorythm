@@ -5,17 +5,25 @@ import type {
   ChatRoutingInfo,
   ChatRoutingState,
   CoachSettings,
+  ConfidenceLevel,
   DailyAssignment,
+  JavaConfidence,
+  LearnerLevel,
   LearnerNote,
   LearnerNoteCategory,
+  OnboardingProfile,
   ProblemStatementRecord,
   ProgressSummary,
+  QuizQuestion,
+  QuizSessionRecord,
+  RoadmapSummary,
   SkipDayStatus,
   SolvedOverviewResponse,
   SyncLogEntry,
   SyncResult,
   ToolEvent,
   TopicDefinition,
+  TopicMasteryStatus,
   TutorThread,
   TutorThreadDetailResponse,
 } from '../../shared/types.ts';
@@ -38,6 +46,9 @@ export interface AppSummaryResponse {
   today: DailyAssignment[];
   backlog?: DailyAssignment[];
   skipDayStatus?: SkipDayStatus;
+  examModeActive?: boolean;
+  topicMastery?: TopicMasteryStatus[];
+  roadmap?: RoadmapSummary;
   progress: ProgressSummary;
   settings: CoachSettings;
   topics: TopicDefinition[];
@@ -134,9 +145,10 @@ export const api = {
   },
 
   markHard: (id: string) =>
-    apiJson<{ ok: boolean; today: DailyAssignment[] }>(`/api/today/${encodeURIComponent(id)}/hard`, {
-      method: 'POST',
-    }),
+    apiJson<{ ok: boolean; today: DailyAssignment[]; rampUpAssignment?: DailyAssignment | null }>(
+      `/api/today/${encodeURIComponent(id)}/hard`,
+      { method: 'POST' }
+    ),
   swapProblem: (id: string) =>
     apiJson<{ ok: boolean; today: DailyAssignment[]; added: DailyAssignment | null }>(
       `/api/today/${encodeURIComponent(id)}/swap`,
@@ -281,6 +293,64 @@ export const api = {
     apiJson<{ ok: boolean; deleted: boolean }>(`/api/notes/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  completeOnboarding: (payload: {
+    javaConfidence: JavaConfidence;
+    topicConfidence: Record<string, ConfidenceLevel>;
+    minutesPerEvening: number;
+    placementStart: string;
+    placementEnd: string;
+    quizAnswers: Record<string, string>;
+    levelOverride?: LearnerLevel | null;
+    skip?: boolean;
+  }) =>
+    apiJson<{
+      ok: boolean;
+      settings: CoachSettings;
+      profile?: OnboardingProfile;
+      estimate?: {
+        estimatedLevel: LearnerLevel;
+        quizScore: number;
+        recommendedDailyTarget: number;
+        suggestedTopicOrder: string[];
+        rationale: string;
+      };
+    }>('/api/onboarding/complete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getRoadmap: () =>
+    apiJson<{
+      roadmap: RoadmapSummary;
+      topicMastery: TopicMasteryStatus[];
+      examModeActive: boolean;
+    }>('/api/roadmap'),
+
+  overrideTopicMastery: (payload: {
+    topicSlug: string;
+    mastered: boolean;
+    advanceWeek?: boolean;
+  }) =>
+    apiJson<{
+      ok: boolean;
+      settings: CoachSettings;
+      topicMastery: TopicMasteryStatus[];
+    }>('/api/mastery/override', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateQuiz: () => apiJson<{ questions: QuizQuestion[] }>('/api/quiz/generate'),
+  submitQuiz: (payload: { questions: QuizQuestion[]; answers: Record<string, string> }) =>
+    apiJson<{ ok: boolean; session: QuizSessionRecord; history: QuizSessionRecord[] }>(
+      '/api/quiz/submit',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  getQuizHistory: () => apiJson<{ history: QuizSessionRecord[] }>('/api/quiz/history'),
 };
 
 export interface StreamErrorMeta {

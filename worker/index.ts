@@ -37,6 +37,16 @@ import {
   recordFailedLogin,
 } from '../shared/auth-lockout.ts';
 import {
+  buildOnboardingProfile,
+  buildRoadmap,
+  computeTopicMastery,
+  generatePatternQuiz,
+  getNextUnmasteredTopicSlug,
+  gradePatternQuiz,
+  isExamModeActive,
+  normalizeExamModeRange,
+} from '../shared/learning-system.ts';
+import {
   applyDailyTargetChange,
   computeProgress,
   computeSolvedOverview,
@@ -820,7 +830,7 @@ export default {
 
     try {
       if (url.pathname === '/api/state/summary' && request.method === 'GET') {
-        const [today, progress, settings, syncLogs, topics, subs, skipDayStatus] = await Promise.all([
+        const [today, progress, settings, syncLogs, topics, subs, skipDayStatus, problems, solvedList, tutorThreads, masteryRecords] = await Promise.all([
           ensureDailyPlan(store, todayKey),
           computeProgress(store, todayKey),
           store.getSettings(),
@@ -828,13 +838,37 @@ export default {
           store.listTopics(),
           store.listPushSubscriptions(),
           getSkipDayStatus(store, todayKey),
+          store.listProblems(),
+          store.listSolvedRecords(),
+          store.listTutorThreads(),
+          store.listPatternMastery(),
         ]);
         const backlog = await listBacklogAssignments(store, todayKey, { todayItems: today });
+        const topicMastery = computeTopicMastery({
+          topics,
+          problems,
+          solvedRecords: solvedList,
+          tutorThreads,
+          masteryRecords,
+          overrides: settings.masteredTopicOverrides ?? [],
+          activeTopicSlug: progress.weekPlan.topicSlug,
+        });
+        const roadmap = buildRoadmap({
+          todayKey,
+          settings,
+          topics,
+          problems,
+          solvedRecords: solvedList,
+          masteryStatuses: topicMastery,
+        });
         return jsonResponse({
           dateKey: todayKey,
           today,
           backlog,
           skipDayStatus,
+          examModeActive: isExamModeActive(settings, todayKey),
+          topicMastery,
+          roadmap,
           progress,
           settings,
           topics,
@@ -869,7 +903,12 @@ export default {
         const action = todayAction[2];
         if (action === 'hard') {
           const result = await markProblemHard(store, id, todayKey);
-          return jsonResponse({ ok: true, revision: result.revision, today: await ensureDailyPlan(store, todayKey) });
+          return jsonResponse({
+            ok: true,
+            revision: result.revision,
+            rampUpAssignment: result.rampUpAssignment,
+            today: await ensureDailyPlan(store, todayKey),
+          });
         }
         if (action === 'swap') {
           return jsonResponse({ ok: true, ...(await swapAssignedProblem(store, id, todayKey)) });
@@ -947,11 +986,19 @@ export default {
       if (url.pathname === '/api/settings' && request.method === 'PUT') {
         const body = (await request.json()) as Record<string, unknown>;
         const patch: Record<string, unknown> = {};
-        if (Array.isArray(body.topicOrder)) {
-          const valid = new Set((await store.listTopics()).map((t) => t.topicSlug));
-          patch.topicOrder = body.topicOrder.map(String).filter((s) => valid.has(s));
+        const needTopics = Array.isArray(body.topicOrder) || Array.isArray(body.masteredTopicOverrides);
+        const validTopics = needTopics
+          ? new Set((await store.listTopics()).map((t) => t.topicSlug))
+          : null;
+        if (Array.isArray(body.topicOrder) && validTopics) {
+          patch.topicOrder = body.topicOrder.map(String).filter((s) => validTopics.has(s));
         }
-        for (const k of ['morningReminderTime', 'eveningReminderTime'] as const) {
+        if (Array.isArray(body.masteredTopicOverrides) && validTopics) {
+          patch.masteredTopicOverrides = Array.from(
+            new Set(body.masteredTopicOverrides.map(String).filter((s) => validTopics.has(s)))
+          );
+        }
+        for (const k of ['morningReminderTime', 'eveningPlanTime', 'eveningReminderTime', 'quietStartTime', 'quietEndTime'] as const) {
           if (typeof body[k] === 'string') {
             if (parseHHMM(String(body[k])) === null) {
               return jsonResponse({ error: `${k} must be HH:MM (24-hour IST).` }, 400);
@@ -970,6 +1017,19 @@ export default {
             return jsonResponse({ error: 'Monday summary time must be HH:MM (24-hour IST).' }, 400);
           }
           patch.mondaySummaryTime = summaryTime;
+        }
+        if (body.examMode && typeof body.examMode === 'object') {
+          const em = body.examMode as Record<string, unknown>;
+          const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+          const startDate = typeof em.startDate === 'string' && dateRe.test(em.startDate) ? em.startDate : null;
+          const endDate = typeof em.endDate === 'string' && dateRe.test(em.endDate) ? em.endDate : null;
+          const label = typeof em.label === 'string' ? em.label.trim().slice(0, 80) || null : null;
+          patch.examMode = normalizeExamModeRange({
+            enabled: Boolean(em.enabled),
+            startDate,
+            endDate,
+            label,
+          });
         }
         if (body.leetcodeUsername !== undefined) {
           const raw = body.leetcodeUsername === null ? '' : String(body.leetcodeUsername).trim();
@@ -993,6 +1053,203 @@ export default {
           backlog = await listBacklogAssignments(store, todayKey, { todayItems: today });
         }
         return jsonResponse({ ok: true, settings: updated, ...(today ? { today, backlog } : {}) });
+      }
+
+      if (url.pathname === '/api/onboarding/complete' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        if (body.skip === true) {
+          const settings = await store.updateSettings({ onboardingCompleted: true });
+          return jsonResponse({ ok: true, settings });
+        }
+        const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+        const javaConfidence = body.javaConfidence;
+        if (javaConfidence !== 'beginner' && javaConfidence !== 'comfortable' && javaConfidence !== 'strong') {
+          return jsonResponse({ error: 'Invalid Java confidence level.' }, 400);
+        }
+        const placementStart = typeof body.placementStart === 'string' && dateRe.test(body.placementStart)
+          ? body.placementStart
+          : '';
+        const placementEnd = typeof body.placementEnd === 'string' && dateRe.test(body.placementEnd)
+          ? body.placementEnd
+          : '';
+        if (!placementStart || !placementEnd) {
+          return jsonResponse({ error: 'Please provide valid placement start and end dates (YYYY-MM-DD).' }, 400);
+        }
+        const minutesPerEvening = Math.max(20, Math.min(240, Math.round(Number(body.minutesPerEvening ?? 60))));
+        const topicConfidence: Record<string, 'new' | 'rusty' | 'comfortable'> = {};
+        if (body.topicConfidence && typeof body.topicConfidence === 'object') {
+          for (const [k, v] of Object.entries(body.topicConfidence as Record<string, unknown>)) {
+            if (v === 'new' || v === 'rusty' || v === 'comfortable') topicConfidence[k] = v;
+          }
+        }
+        const quizAnswers: Record<string, string> = {};
+        if (body.quizAnswers && typeof body.quizAnswers === 'object') {
+          for (const [k, v] of Object.entries(body.quizAnswers as Record<string, unknown>)) {
+            if (typeof v === 'string') quizAnswers[k] = v;
+          }
+        }
+        const levelOverride =
+          body.levelOverride === 'beginner' || body.levelOverride === 'intermediate' || body.levelOverride === 'advanced'
+            ? body.levelOverride
+            : null;
+        const [topics, problems, solvedRecords] = await Promise.all([
+          store.listTopics(),
+          store.listProblems(),
+          store.listSolvedRecords(),
+        ]);
+        const { profile, estimate } = buildOnboardingProfile({
+          javaConfidence,
+          topicConfidence,
+          quizAnswers,
+          minutesPerEvening,
+          placementStart,
+          placementEnd,
+          levelOverride,
+          solvedRecords,
+          problems,
+          topics,
+        });
+        const settings = await store.updateSettings({
+          onboardingCompleted: true,
+          onboardingProfile: profile,
+          dailyTarget: estimate.recommendedDailyTarget,
+          topicOrder: estimate.suggestedTopicOrder,
+        });
+        return jsonResponse({ ok: true, settings, profile, estimate });
+      }
+
+      if (url.pathname === '/api/roadmap' && request.method === 'GET') {
+        const [settings, topics, problems, solvedRecords, tutorThreads, masteryRecords, weekPlan] =
+          await Promise.all([
+            store.getSettings(),
+            store.listTopics(),
+            store.listProblems(),
+            store.listSolvedRecords(),
+            store.listTutorThreads(),
+            store.listPatternMastery(),
+            ensureWeeklyPlan(store, todayKey),
+          ]);
+        const topicMastery = computeTopicMastery({
+          topics,
+          problems,
+          solvedRecords,
+          tutorThreads,
+          masteryRecords,
+          overrides: settings.masteredTopicOverrides ?? [],
+          activeTopicSlug: weekPlan.topicSlug,
+        });
+        const roadmap = buildRoadmap({
+          todayKey,
+          settings,
+          topics,
+          problems,
+          solvedRecords,
+          masteryStatuses: topicMastery,
+        });
+        return jsonResponse({ roadmap, topicMastery, examModeActive: isExamModeActive(settings, todayKey) });
+      }
+
+      if (url.pathname === '/api/mastery/override' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          topicSlug?: string;
+          mastered?: boolean;
+          advanceWeek?: boolean;
+        };
+        const rawSlug = String(body.topicSlug ?? '').trim();
+        if (!rawSlug) return jsonResponse({ error: 'topicSlug is required.' }, 400);
+        const [settings, topics, problems, solvedRecords, tutorThreads, masteryRecords] =
+          await Promise.all([
+            store.getSettings(),
+            store.listTopics(),
+            store.listProblems(),
+            store.listSolvedRecords(),
+            store.listTutorThreads(),
+            store.listPatternMastery(),
+          ]);
+        const resolved = resolveTopicSlug(rawSlug) ?? rawSlug;
+        if (!topics.some((t) => t.topicSlug === resolved)) {
+          return jsonResponse({ error: `Unknown topic "${rawSlug}".` }, 400);
+        }
+        const nextOverrides = new Set(settings.masteredTopicOverrides ?? []);
+        if (body.mastered) nextOverrides.add(resolved);
+        else nextOverrides.delete(resolved);
+        const updatedSettings = await store.updateSettings({
+          masteredTopicOverrides: Array.from(nextOverrides),
+        });
+        const weekPlan = await ensureWeeklyPlan(store, todayKey, { settings: updatedSettings, topics });
+        const topicMastery = computeTopicMastery({
+          topics,
+          problems,
+          solvedRecords,
+          tutorThreads,
+          masteryRecords,
+          overrides: updatedSettings.masteredTopicOverrides ?? [],
+          activeTopicSlug: weekPlan.topicSlug,
+        });
+        let nextWeekPlan = weekPlan;
+        let today = undefined;
+        if (body.mastered && body.advanceWeek && weekPlan.topicSlug === resolved) {
+          const nextSlug = getNextUnmasteredTopicSlug(
+            updatedSettings.topicOrder,
+            resolved,
+            topicMastery
+          );
+          if (nextSlug && nextSlug !== resolved) {
+            const replanned = await setWeekTopicAndReplan(store, nextSlug, todayKey);
+            nextWeekPlan = replanned.plan;
+            today = replanned.today;
+          }
+        }
+        return jsonResponse({
+          ok: true,
+          settings: updatedSettings,
+          weekPlan: nextWeekPlan,
+          topicMastery,
+          ...(today ? { today } : {}),
+        });
+      }
+
+      if (url.pathname === '/api/quiz/generate' && request.method === 'GET') {
+        const questions = generatePatternQuiz(`${Date.now()}-${Math.random()}`, 5);
+        return jsonResponse({ questions });
+      }
+
+      if (url.pathname === '/api/quiz/submit' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          questions?: Array<{
+            id: string;
+            clue: string;
+            options: string[];
+            correctPattern: string;
+            explanation: string;
+          }>;
+          answers?: Record<string, string>;
+        };
+        if (!Array.isArray(body.questions) || body.questions.length === 0) {
+          return jsonResponse({ error: 'Quiz questions are required.' }, 400);
+        }
+        const answers: Record<string, string> = {};
+        if (body.answers && typeof body.answers === 'object') {
+          for (const [k, v] of Object.entries(body.answers)) {
+            if (typeof v === 'string') answers[k] = v;
+          }
+        }
+        const graded = gradePatternQuiz(body.questions, answers);
+        const session = {
+          id: `quiz_${crypto.randomUUID()}`,
+          score: graded.score,
+          total: graded.total,
+          results: graded.results,
+          completedAt: new Date().toISOString(),
+        };
+        await store.insertQuizSession(session);
+        const history = await store.listQuizSessions(10);
+        return jsonResponse({ ok: true, session, history });
+      }
+
+      if (url.pathname === '/api/quiz/history' && request.method === 'GET') {
+        const history = await store.listQuizSessions(10);
+        return jsonResponse({ history });
       }
 
       if (url.pathname === '/api/sync' && request.method === 'POST') {
@@ -1315,6 +1572,7 @@ export default {
     }
 
     const needMorning = isWithinReminderWindow(now, settings.morningReminderTime, 30);
+    const needEveningPlan = isWithinReminderWindow(now, settings.eveningPlanTime || '18:30', 30);
     const needEvening = isWithinReminderWindow(now, settings.eveningReminderTime, 30);
     const needMondaySummary = isWithinReminderWindow(now, settings.mondaySummaryTime, 30, 1);
 
@@ -1354,8 +1612,10 @@ export default {
       recentKeys.push(dedupeKey);
     };
 
-    // 1b. Event-driven proactive check-ins (only outside IST quiet hours)
-    if (syncResult?.ok && !isQuietHoursIst(now)) {
+    const examPaused = isExamModeActive(settings, todayKey);
+
+    // 1b. Event-driven proactive check-ins (only outside IST quiet hours and exam mode)
+    if (syncResult?.ok && !isQuietHoursIst(now, settings) && !examPaused) {
       if (syncResult.newlyMarkedSolved.length > 0) {
         const firstSlug = syncResult.newlyMarkedSolved[0];
         const [solvedProbs, solvedRecs] = await Promise.all([
@@ -1399,8 +1659,12 @@ export default {
       }
     }
 
-    // Respect quiet hours (22:00–07:30 IST) for all scheduled proactive messages
-    if (isQuietHoursIst(now) || (!needMorning && !needEvening && !needMondaySummary)) {
+    // Respect quiet hours (default 22:00–07:30 IST) and Exam Mode for all scheduled proactive messages
+    if (
+      isQuietHoursIst(now, settings) ||
+      examPaused ||
+      (!needMorning && !needEveningPlan && !needEvening && !needMondaySummary)
+    ) {
       return;
     }
 
@@ -1435,6 +1699,21 @@ export default {
           idleStatus,
         });
         await sendProactive(key, 'morning', msg);
+      }
+    }
+
+    // 2b. Evening plan (default 18:30 IST)
+    if (needEveningPlan && settings.importCompleted) {
+      const key = buildReminderDedupeKey('evening_plan', todayKey);
+      if (canSendProactiveUpdate(recentKeys, key, todayKey)) {
+        const pending = today.filter((a) => a.status === 'pending');
+        const msg = composeProactiveMessage({
+          kind: 'evening_plan',
+          topicName: weekPlan.topicName,
+          pendingTitles: pending.map((a) => a.problem?.title ?? a.slug),
+          idleStatus,
+        });
+        await sendProactive(key, 'evening_plan', msg);
       }
     }
 

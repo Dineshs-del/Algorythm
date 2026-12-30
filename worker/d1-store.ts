@@ -13,9 +13,11 @@ import type {
   Difficulty,
   LearnerNote,
   LoginAttemptRecord,
+  PatternMasteryRecord,
   Problem,
   ProblemStatementRecord,
   PushSubscriptionRecord,
+  QuizSessionRecord,
   RevisionItem,
   RevisionReason,
   RevisionStatus,
@@ -44,7 +46,10 @@ const DEFAULT_SETTINGS: CoachSettings = {
   topicOrder: DEFAULT_TOPICS.map((t) => t.topicSlug),
   dailyTarget: 2,
   morningReminderTime: '08:00',
+  eveningPlanTime: '18:30',
   eveningReminderTime: '21:00',
+  quietStartTime: '22:00',
+  quietEndTime: '07:30',
   mondaySummaryTime: '08:00',
   timezone: 'Asia/Kolkata',
   importCursorSkip: 0,
@@ -55,6 +60,10 @@ const DEFAULT_SETTINGS: CoachSettings = {
   lastSuccessfulSyncAt: null,
   leetcodeUsername: null,
   profileTotalSolved: null,
+  onboardingCompleted: false,
+  onboardingProfile: null,
+  examMode: { enabled: false, startDate: null, endDate: null, label: null },
+  masteredTopicOverrides: [],
 };
 
 function parseArr<T>(raw: unknown): T[] {
@@ -188,11 +197,26 @@ export class D1CoachStore implements CoachStore {
   private prepareUpsertAssignment(a: DailyAssignment): D1PreparedStatement {
     return this.db
       .prepare(
-        `INSERT INTO daily_assignments (id, date_key, slug, source, status, carry_over_from, revision_id, revision_stage, scheduled_at, completed_at, position, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET date_key = excluded.date_key, slug = excluded.slug, source = excluded.source, status = excluded.status, carry_over_from = excluded.carry_over_from, revision_id = excluded.revision_id, revision_stage = excluded.revision_stage, scheduled_at = excluded.scheduled_at, completed_at = excluded.completed_at, position = excluded.position, notes = excluded.notes`
+        `INSERT INTO daily_assignments (id, date_key, slug, source, status, carry_over_from, revision_id, revision_stage, scheduled_at, completed_at, position, notes, pick_reason, ramp_for_slug)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET date_key = excluded.date_key, slug = excluded.slug, source = excluded.source, status = excluded.status, carry_over_from = excluded.carry_over_from, revision_id = excluded.revision_id, revision_stage = excluded.revision_stage, scheduled_at = excluded.scheduled_at, completed_at = excluded.completed_at, position = excluded.position, notes = excluded.notes, pick_reason = excluded.pick_reason, ramp_for_slug = excluded.ramp_for_slug`
       )
-      .bind(a.id, a.dateKey, a.slug, a.source, a.status, a.carryOverFrom, a.revisionId, a.revisionStage, a.scheduledAt, a.completedAt, a.position, a.notes);
+      .bind(
+        a.id,
+        a.dateKey,
+        a.slug,
+        a.source,
+        a.status,
+        a.carryOverFrom,
+        a.revisionId,
+        a.revisionStage,
+        a.scheduledAt,
+        a.completedAt,
+        a.position,
+        a.notes,
+        a.pickReason ?? null,
+        a.rampForSlug ?? null
+      );
   }
 
   private prepareUpsertRevision(item: RevisionItem): D1PreparedStatement {
@@ -644,6 +668,8 @@ export class D1CoachStore implements CoachStore {
       completedAt: r.completed_at ? String(r.completed_at) : null,
       position: Number(r.position ?? 0),
       notes: r.notes ? String(r.notes) : null,
+      pickReason: r.pick_reason ? String(r.pick_reason) : null,
+      rampForSlug: r.ramp_for_slug ? String(r.ramp_for_slug) : null,
     };
   }
 
@@ -1336,6 +1362,81 @@ export class D1CoachStore implements CoachStore {
         record.source,
         record.fetchedAt,
         record.updatedAt
+      )
+      .run();
+  }
+
+  async listPatternMastery(): Promise<PatternMasteryRecord[]> {
+    const { results } = await this.db
+      .prepare('SELECT * FROM pattern_mastery ORDER BY topic_slug ASC, pattern ASC')
+      .all();
+    return results.map((r) => ({
+      topicSlug: String(r.topic_slug),
+      pattern: String(r.pattern),
+      firstCleanSlug: r.first_clean_slug ? String(r.first_clean_slug) : null,
+      firstCleanSolvedAt: r.first_clean_solved_at ? String(r.first_clean_solved_at) : null,
+      followupCleanSlug: r.followup_clean_slug ? String(r.followup_clean_slug) : null,
+      followupCleanSolvedAt: r.followup_clean_solved_at ? String(r.followup_clean_solved_at) : null,
+      masteredOverride: Number(r.mastered_override ?? 0) === 1,
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async upsertPatternMastery(record: PatternMasteryRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO pattern_mastery (
+           topic_slug, pattern, first_clean_slug, first_clean_solved_at,
+           followup_clean_slug, followup_clean_solved_at, mastered_override, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(topic_slug, pattern) DO UPDATE SET
+           first_clean_slug = excluded.first_clean_slug,
+           first_clean_solved_at = excluded.first_clean_solved_at,
+           followup_clean_slug = excluded.followup_clean_slug,
+           followup_clean_solved_at = excluded.followup_clean_solved_at,
+           mastered_override = excluded.mastered_override,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        record.topicSlug,
+        record.pattern,
+        record.firstCleanSlug,
+        record.firstCleanSolvedAt,
+        record.followupCleanSlug,
+        record.followupCleanSolvedAt,
+        record.masteredOverride ? 1 : 0,
+        record.updatedAt
+      )
+      .run();
+  }
+
+  async listQuizSessions(limit = 20): Promise<QuizSessionRecord[]> {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const { results } = await this.db
+      .prepare('SELECT * FROM quiz_sessions ORDER BY completed_at DESC LIMIT ?')
+      .bind(safeLimit)
+      .all();
+    return results.map((r) => ({
+      id: String(r.id),
+      score: Number(r.score ?? 0),
+      total: Number(r.total ?? 5),
+      results: parseArr<QuizSessionRecord['results'][number]>(r.questions_json),
+      completedAt: String(r.completed_at),
+    }));
+  }
+
+  async insertQuizSession(session: QuizSessionRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO quiz_sessions (id, score, total, questions_json, completed_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(
+        session.id,
+        session.score,
+        session.total,
+        JSON.stringify(session.results),
+        session.completedAt
       )
       .run();
   }
